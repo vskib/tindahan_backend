@@ -24,13 +24,6 @@ export function salesRoutes({ db, mw, config, logger }) {
   // ---- Checkout: the browser sends only product ids, quantities, cash and an idempotency key. ----
   r.post('/checkout', requireAuth, mw.limiters.checkout, validate({ body: checkoutBody }), async (req, res) => {
     const b = req.valid.body;
-    const bundleProducts = unwrap(await db.from('products').select('id')
-      .in('id', [...new Set(b.items.map((item) => item.product_id))])
-      .eq('sale_mode', 'bundle'));
-    if (bundleProducts.length > 0) {
-      throw new AppError(409, 'BUNDLE_CHECKOUT_NOT_READY',
-        'Bundle checkout is not enabled yet. The database checkout function must be updated before these items can be sold.');
-    }
     const { data, error } = await db.rpc('checkout_sale', {
       p_cashier_id: req.user.id, p_idempotency_key: b.idempotency_key,
       p_items: b.items, p_cash_received_centavos: b.cash_received_centavos,
@@ -107,7 +100,7 @@ export function salesRoutes({ db, mw, config, logger }) {
   });
 
   r.get('/sales/:id', requireAuth, validate({ params: idParam }), async (req, res) => {
-    let q = db.from('sales').select(`${SALE_COLS}, items:sale_items(product_id, product_name, qty, unit_price_centavos, line_total_centavos)`)
+    let q = db.from('sales').select(`${SALE_COLS}, items:sale_items(product_id, product_name, qty, unit_price_centavos, line_total_centavos, sale_unit, units_per_sale)`)
       .eq('id', req.valid.params.id);
     if (req.user.role !== 'owner') q = q.eq('cashier_id', req.user.id);
     const row = unwrap(await q.maybeSingle());
@@ -141,7 +134,7 @@ export function salesRoutes({ db, mw, config, logger }) {
 
       for (let itemOffset = 0; ; itemOffset += itemsPageSize) {
         const items = unwrap(await db.from('sale_items')
-          .select('product_id, product_name, qty, line_total_centavos')
+          .select('product_id, product_name, qty, units_per_sale, line_total_centavos')
           .in('sale_id', saleIds).order('sale_id').order('product_id')
           .range(itemOffset, itemOffset + itemsPageSize - 1));
         if (items.length === 0) break;
@@ -163,13 +156,13 @@ export function salesRoutes({ db, mw, config, logger }) {
             qty_sold: 0,
             total_centavos: 0,
           };
-          productTotal.qty_sold += Number(item.qty);
+          productTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
           productTotal.total_centavos += Number(item.line_total_centavos);
           productTotals.set(productKey, productTotal);
 
           const category = product?.category?.trim() || 'Other';
           const categoryTotal = categoryTotals.get(category) ?? { category, qty_sold: 0, total_centavos: 0 };
-          categoryTotal.qty_sold += Number(item.qty);
+          categoryTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
           categoryTotal.total_centavos += Number(item.line_total_centavos);
           categoryTotals.set(category, categoryTotal);
         }
@@ -204,7 +197,7 @@ export function salesRoutes({ db, mw, config, logger }) {
 
       const saleIds = sales.map((sale) => sale.id);
       const saleItems = saleIds.length
-        ? unwrap(await db.from('sale_items').select('sale_id, product_id, qty').in('sale_id', saleIds))
+        ? unwrap(await db.from('sale_items').select('sale_id, product_id, qty, units_per_sale').in('sale_id', saleIds))
         : [];
       // Cost data is private to owners. Cashiers may see their own sales summary,
       // but their response must never include cost-derived margin information.
@@ -217,7 +210,7 @@ export function salesRoutes({ db, mw, config, logger }) {
       const saleCostBySale = new Map();
       const saleCostCompleteBySale = new Map(sales.map((sale) => [sale.id, true]));
       for (const item of saleItems) {
-        const qty = Number(item.qty || 0);
+        const qty = Number(item.qty || 0) * Number(item.units_per_sale ?? 1);
         itemQtyBySale.set(item.sale_id, (itemQtyBySale.get(item.sale_id) ?? 0) + qty);
         if (owner) {
           const cost = productCostMap.get(item.product_id);

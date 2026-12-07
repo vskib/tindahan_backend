@@ -79,17 +79,22 @@ describe('POST /api/checkout', () => {
     assert.equal(await stockOf(infra.sup, p), 5);
   });
 
-  it('refuses bundle checkout until the database function supports piece-level stock conversion', async () => {
+  it('sells a bundle at its bundle price and deducts its piece count from stock', async () => {
     const p = await mkProduct(svc, owner, { price: 500, stock: 10 });
     await infra.sup.query(`update public.products
       set sale_mode = 'bundle', pack_size = 3, pack_price_centavos = 500
       where id = $1`, [p]);
-    const salesBefore = await count(infra.sup, 'sales');
-    const r = await sell(c1, [line(p)], 500);
-    assert.equal(r.status, 409);
-    assert.equal(r.body.error.code, 'BUNDLE_CHECKOUT_NOT_READY');
-    assert.equal(await count(infra.sup, 'sales'), salesBefore);
-    assert.equal(await stockOf(infra.sup, p), 10);
+    const r = await sell(c1, [line(p, 2)], 1000);
+    assert.equal(r.status, 201);
+    assert.equal(r.body.data.total_centavos, 1000);
+    assert.deepEqual(r.body.data.items.map((item) => [
+      item.qty, item.unit_price_centavos, item.line_total_centavos, item.sale_unit, item.units_per_sale,
+    ]), [[2, 500, 1000, 'pack', 3]]);
+    assert.equal(await stockOf(infra.sup, p), 4);
+    const movement = (await infra.sup.query(
+      `select delta, qty_after from public.inventory_movements where product_id = $1 and sale_id = $2`,
+      [p, r.body.data.sale_id])).rows[0];
+    assert.deepEqual(movement, { delta: -6, qty_after: 4 });
   });
 
   it('insufficient stock: 409 names the product; invalid or archived product: 404', async () => {
@@ -254,6 +259,22 @@ describe('sales history, receipts and daily totals', () => {
     assert.ok(after_.dash.recent_sales.some((s) => s.txn_no === sale.txn_no));
     assert.ok(after_.dash.active_products >= 1);
     assert.equal(after_.dash.inventory_status.available_count - before.dash.inventory_status.available_count, 1);
+  });
+
+  it('product sales reports count bundle contents as physical units', async () => {
+    const name = `${tag} Bundle Candy`;
+    const p = await mkProduct(svc, owner, { name, price: 500, stock: 10 });
+    await infra.sup.query(`update public.products
+      set category = 'Snacks', sale_mode = 'bundle', pack_size = 3, pack_price_centavos = 500
+      where id = $1`, [p]);
+    const sale = await sell(c1, [line(p, 2)], 1000);
+    assert.equal(sale.status, 201);
+
+    const report = await a.as(owner).get('/api/reports/product-sales');
+    const row = report.body.data.products.find((product) => product.product_id === p);
+    assert.deepEqual([row.qty_sold, row.total_centavos], [6, 1000]);
+    const snacks = report.body.data.categories.find((category) => category.category === 'Snacks');
+    assert.ok(snacks.qty_sold >= 6);
   });
 
   it('owner product-sales analytics rank products by quantity and aggregate category revenue', async () => {

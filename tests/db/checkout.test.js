@@ -34,6 +34,25 @@ describe('successful cash checkout', () => {
     assert.equal(r.change_centavos, 0);
   });
 
+  it('charges bundle price and deducts the correct number of physical pieces', async () => {
+    const p = await mkProduct(svc, owner, { price: 500, stock: 10 });
+    await svc.query(`update public.products
+      set sale_mode = 'bundle', pack_size = 3, pack_price_centavos = 500
+      where id = $1`, [p]);
+    const r = await checkout(svc, cashier, uuid(), [{ product_id: p, qty: 2 }], 1000);
+    assert.equal(r.total_centavos, 1000);
+    assert.deepEqual(r.items.map((item) => [
+      item.qty, item.unit_price_centavos, item.line_total_centavos, item.sale_unit, item.units_per_sale,
+    ]), [[2, 500, 1000, 'pack', 3]]);
+    assert.equal(await stockOf(sup, p), 4);
+    const movement = (await sup.query(
+      `select delta, qty_after from public.inventory_movements where product_id = $1 and sale_id = $2`,
+      [p, r.sale_id])).rows[0];
+    assert.deepEqual(movement, { delta: -6, qty_after: 4 });
+    await expectCode(checkout(svc, cashier, uuid(), [{ product_id: p, qty: 2 }], 1000), 'INSUFFICIENT_STOCK');
+    assert.equal(await stockOf(sup, p), 4);
+  });
+
   it('ignores prices/totals sent by the browser', async () => {
     const p = await mkProduct(svc, owner, { price: 2500 });
     const r = await checkout(svc, cashier, uuid(),

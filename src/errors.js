@@ -27,9 +27,14 @@ const BUSINESS = {
   INVALID_PRODUCT: () => [404, 'That product was not found or is no longer available.'],
   DUPLICATE_BARCODE: () => [409, 'Another product already uses this barcode/SKU.'],
   IDEMPOTENCY_KEY_REUSED: () => [409, 'This checkout request was already used with different items. Start a new sale.'],
-  INSUFFICIENT_STOCK: (d) => [409, d.name
-    ? `Not enough stock for "${d.name}": ${d.available} available, ${d.requested} requested.`
-    : 'Not enough stock to complete this sale.'],
+  INSUFFICIENT_STOCK: (d) => {
+    const available = d.sale_unit === 'pack'
+      ? `${d.available} ${Number(d.available) === 1 ? 'bundle' : 'bundles'}`
+      : d.available;
+    return [409, d.name
+      ? `Not enough stock for "${d.name}": ${available} available, ${d.requested} requested.`
+      : 'Not enough stock to complete this sale.'];
+  },
   NEGATIVE_STOCK: (d) => [409, `That would make stock negative (${d.available} in stock).`],
   INSUFFICIENT_CASH: (d) => [422, d.total_centavos
     ? `Cash received (${peso(d.cash_received_centavos)}) is less than the total (${peso(d.total_centavos)}).`

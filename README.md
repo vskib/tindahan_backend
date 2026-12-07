@@ -10,4 +10,4 @@ The service role key has full database access. Keep it on the backend host, out 
 
 ## Database setup
 
-The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense, product-image, category, and product sale-mode migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone. Individual and bundle sale modes can be configured and displayed on products; the externally managed `checkout_sale` function must also be updated before bundle sales can be completed in the POS.
+The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense, product-image, category, product sale-mode, and bundle-checkout migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone. Apply the migrations to the existing core schema to configure individual or bundle products and enable bundle pricing with piece-level stock deduction.
