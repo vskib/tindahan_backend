@@ -19,7 +19,8 @@ export function makeLimiters(cfg) {
 
 export function makeAuth({ auth, db }) {
   const requireAuth = async (req, res, next) => {
-    const m = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/.exec(req.get('authorization') ?? '');
+    const m = /^Bearer ([A-Za-z0-9._-]+)$/.exec(
+  req.get('authorization') ?? '');
     if (!m || m[1].length > 4096) throw new AppError(401, 'UNAUTHENTICATED', 'Please log in.');
     let identity;
     try {
