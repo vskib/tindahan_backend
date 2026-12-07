@@ -79,6 +79,19 @@ describe('POST /api/checkout', () => {
     assert.equal(await stockOf(infra.sup, p), 5);
   });
 
+  it('refuses bundle checkout until the database function supports piece-level stock conversion', async () => {
+    const p = await mkProduct(svc, owner, { price: 500, stock: 10 });
+    await infra.sup.query(`update public.products
+      set sale_mode = 'bundle', pack_size = 3, pack_price_centavos = 500
+      where id = $1`, [p]);
+    const salesBefore = await count(infra.sup, 'sales');
+    const r = await sell(c1, [line(p)], 500);
+    assert.equal(r.status, 409);
+    assert.equal(r.body.error.code, 'BUNDLE_CHECKOUT_NOT_READY');
+    assert.equal(await count(infra.sup, 'sales'), salesBefore);
+    assert.equal(await stockOf(infra.sup, p), 10);
+  });
+
   it('insufficient stock: 409 names the product; invalid or archived product: 404', async () => {
     const p = await mkProduct(svc, owner, { name: 'Last Biscuit', price: 500, stock: 2 });
     const r = await sell(c1, [line(p, 3)], 99999);

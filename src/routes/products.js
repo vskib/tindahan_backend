@@ -5,7 +5,7 @@ import {
   validate, idParam, productListQuery, barcodeLookupQuery, movementsQuery, productCreate, productUpdate, stockAdjustment,
 } from '../validation.js';
 
-const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, pack_size, pack_price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
+const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, sale_mode, pack_size, pack_price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
 
 /** Keep only characters that are safe inside a PostgREST filter value (no commas, parens, quotes, wildcards). */
 export const cleanSearch = (s) => s.replace(/[^\p{L}\p{N} .\-'&/#]/gu, '').trim();
@@ -64,6 +64,7 @@ export function productRoutes({ db, mw }) {
     unwrap(await db.from('products').update({
       category: b.category,
       image_path: b.image_path ?? null,
+      sale_mode: b.sale_mode,
       pack_size: b.pack_size ?? null,
       pack_price_centavos: b.pack_price_centavos ?? null,
     }).eq('id', out.id));
@@ -84,8 +85,9 @@ export function productRoutes({ db, mw }) {
     if (Object.hasOwn(b, 'category')) {
       unwrap(await db.from('products').update({ category: b.category }).eq('id', id));
     }
-    if (Object.hasOwn(b, 'pack_size') || Object.hasOwn(b, 'pack_price_centavos')) {
+    if (Object.hasOwn(b, 'sale_mode') || Object.hasOwn(b, 'pack_size') || Object.hasOwn(b, 'pack_price_centavos')) {
       unwrap(await db.from('products').update({
+        sale_mode: b.sale_mode ?? 'individual',
         pack_size: b.pack_size ?? null,
         pack_price_centavos: b.pack_price_centavos ?? null,
       }).eq('id', id));

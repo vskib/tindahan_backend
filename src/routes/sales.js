@@ -24,6 +24,13 @@ export function salesRoutes({ db, mw, config, logger }) {
   // ---- Checkout: the browser sends only product ids, quantities, cash and an idempotency key. ----
   r.post('/checkout', requireAuth, mw.limiters.checkout, validate({ body: checkoutBody }), async (req, res) => {
     const b = req.valid.body;
+    const bundleProducts = unwrap(await db.from('products').select('id')
+      .in('id', [...new Set(b.items.map((item) => item.product_id))])
+      .eq('sale_mode', 'bundle'));
+    if (bundleProducts.length > 0) {
+      throw new AppError(409, 'BUNDLE_CHECKOUT_NOT_READY',
+        'Bundle checkout is not enabled yet. The database checkout function must be updated before these items can be sold.');
+    }
     const { data, error } = await db.rpc('checkout_sale', {
       p_cashier_id: req.user.id, p_idempotency_key: b.idempotency_key,
       p_items: b.items, p_cash_received_centavos: b.cash_received_centavos,

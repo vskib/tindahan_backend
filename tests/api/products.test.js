@@ -18,11 +18,12 @@ describe('creating and updating products', () => {
   it('creates a product with stock, cost and an audit movement', async () => {
     const r = await create({
       name: `${tag} Lucky Me`, barcode: `${tag}-001`, category: 'Snacks',
-      pack_size: 3, pack_price_centavos: 500,
+      price_centavos: 500, sale_mode: 'bundle', pack_size: 3, pack_price_centavos: 500,
     });
     assert.equal(r.status, 201);
     assert.equal(r.body.data.stock_qty, 10);
     assert.equal(r.body.data.cost_centavos, 1000);
+    assert.equal(r.body.data.sale_mode, 'bundle');
     assert.equal(r.body.data.pack_size, 3);
     assert.equal(r.body.data.pack_price_centavos, 500);
     assert.equal(r.body.data.barcode, `${tag}-001`);
@@ -40,6 +41,7 @@ describe('creating and updating products', () => {
       { name: '' }, { name: '   ' }, { price_centavos: 0 }, { price_centavos: -5 }, { price_centavos: 10.5 },
       { price_centavos: '100' }, { cost_centavos: -1 }, { initial_stock: -1 }, { initial_stock: 1.5 },
       { low_stock_threshold: -2 }, { price_centavos: 100_000_001 }, { name: 'x'.repeat(121) },
+      { sale_mode: 'bundle' }, { sale_mode: 'bundle', pack_size: 3, pack_price_centavos: 400 },
       { pack_size: 3 }, { pack_price_centavos: 500 }, { pack_size: 1, pack_price_centavos: 500 },
       { stock_qty: 50 }, { is_admin: true }, { id: uuid() },
     ];
@@ -62,21 +64,23 @@ describe('creating and updating products', () => {
 
   it('PUT changes details but never stock; omitted cost is left alone', async () => {
     const p = (await create({
-      name: `${tag} Edit`, price_centavos: 1000, cost_centavos: 700, initial_stock: 8, category: 'Snacks',
+      name: `${tag} Edit`, price_centavos: 500, cost_centavos: 700, initial_stock: 8, category: 'Snacks',
+      sale_mode: 'bundle',
       pack_size: 3, pack_price_centavos: 500,
     })).body.data;
     const r = await a.as(owner).put(`/api/products/${p.id}`).send({
-      name: `${tag} Edited`, barcode: null, category: 'Household', price_centavos: 1200,
-      pack_size: 4, pack_price_centavos: 600, low_stock_threshold: 2 });
+      name: `${tag} Edited`, barcode: null, category: 'Household', price_centavos: 600,
+      sale_mode: 'bundle', pack_size: 4, pack_price_centavos: 600, low_stock_threshold: 2 });
     assert.equal(r.status, 200);
     assert.deepEqual([
-      r.body.data.name, r.body.data.category, r.body.data.price_centavos, r.body.data.pack_size,
+      r.body.data.name, r.body.data.category, r.body.data.price_centavos, r.body.data.sale_mode, r.body.data.pack_size,
       r.body.data.pack_price_centavos, r.body.data.stock_qty, r.body.data.cost_centavos, r.body.data.low_stock_threshold,
-    ], [`${tag} Edited`, 'Household', 1200, 4, 600, 8, 700, 2]);
+    ], [`${tag} Edited`, 'Household', 600, 'bundle', 4, 600, 8, 700, 2]);
     const cleared = await a.as(owner).put(`/api/products/${p.id}`).send({
       name: `${tag} Edited`, barcode: null, category: 'Household', price_centavos: 1200,
-      pack_size: null, pack_price_centavos: null, low_stock_threshold: 2,
+      sale_mode: 'individual', pack_size: null, pack_price_centavos: null, low_stock_threshold: 2,
     });
+    assert.equal(cleared.body.data.sale_mode, 'individual');
     assert.equal(cleared.body.data.pack_size, null);
     assert.equal(cleared.body.data.pack_price_centavos, null);
     const sneaky = await a.as(owner).put(`/api/products/${p.id}`).send({
