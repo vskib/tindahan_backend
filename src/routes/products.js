@@ -5,7 +5,7 @@ import {
   validate, idParam, productListQuery, barcodeLookupQuery, movementsQuery, productCreate, productUpdate, stockAdjustment,
 } from '../validation.js';
 
-const PRODUCT_COLS = 'id, name, barcode, price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
+const PRODUCT_COLS = 'id, name, barcode, image_path, price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
 
 /** Keep only characters that are safe inside a PostgREST filter value (no commas, parens, quotes, wildcards). */
 export const cleanSearch = (s) => s.replace(/[^\p{L}\p{N} .\-'&/#]/gu, '').trim();
@@ -60,6 +60,7 @@ export function productRoutes({ db, mw }) {
       p_actor: req.user.id, p_name: b.name, p_barcode: b.barcode ?? null, p_price_centavos: b.price_centavos,
       p_cost_centavos: b.cost_centavos, p_initial_stock: b.initial_stock, p_low_stock_threshold: b.low_stock_threshold,
     }));
+    unwrap(await db.from('products').update({ image_path: b.image_path ?? null }).eq('id', out.id));
     const row = unwrap(await db.from('products').select(PRODUCT_COLS).eq('id', out.id).single());
     res.status(201).json({ data: (await withCosts([row]))[0] });
   });
@@ -71,6 +72,9 @@ export function productRoutes({ db, mw }) {
       p_actor: req.user.id, p_product_id: id, p_name: b.name, p_barcode: b.barcode, p_price_centavos: b.price_centavos,
       p_cost_centavos: b.cost_centavos ?? null, p_low_stock_threshold: b.low_stock_threshold, p_is_active: null,
     }));
+    if (Object.hasOwn(b, 'image_path')) {
+      unwrap(await db.from('products').update({ image_path: b.image_path }).eq('id', id));
+    }
     const row = unwrap(await db.from('products').select(PRODUCT_COLS).eq('id', id).single());
     res.json({ data: (await withCosts([row]))[0] });
   });

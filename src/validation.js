@@ -22,6 +22,7 @@ const int = (min, max) => z.number().int().min(min).max(max);       // no coerci
 const centavos = int(1, 100_000_000);                                // up to PHP 1,000,000.00
 const name = z.string().trim().min(1, 'Required').max(120);
 const barcode = z.string().trim().max(64).nullable().transform((v) => (v ? v : null));
+const imagePath = z.string().max(100).regex(/^products\/[a-z0-9-]+\.(jpg|png|webp)$/i).nullable();
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((s) => {
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s);
@@ -48,6 +49,7 @@ export const periodSalesQuery = z.object({ from: ymd, to: ymd, period: z.enum(['
 export const productCreate = z.strictObject({
   name,
   barcode: barcode.optional(),
+  image_path: imagePath.optional(),
   price_centavos: centavos,
   cost_centavos: int(0, 100_000_000),
   initial_stock: int(0, 1_000_000).default(0),
@@ -57,6 +59,7 @@ export const productCreate = z.strictObject({
 export const productUpdate = z.strictObject({
   name,
   barcode,
+  image_path: imagePath.optional(),
   price_centavos: centavos,
   cost_centavos: int(0, 100_000_000).optional(),
   low_stock_threshold: int(0, 1_000_000),

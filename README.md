@@ -10,4 +10,4 @@ The service role key has full database access. Keep it on the backend host, out 
 
 ## Database setup
 
-The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout does not include the `../supabase/migrations` directory referenced by the test setup, so a database cannot be initialized from this repository as provided.
+The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense and product-image migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone.
