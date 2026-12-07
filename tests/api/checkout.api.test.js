@@ -240,6 +240,28 @@ describe('sales history, receipts and daily totals', () => {
     assert.equal(after_.dash.date, today);
     assert.ok(after_.dash.recent_sales.some((s) => s.txn_no === sale.txn_no));
     assert.ok(after_.dash.active_products >= 1);
+    assert.equal(after_.dash.inventory_status.available_count - before.dash.inventory_status.available_count, 1);
+  });
+
+  it('owner product-sales analytics rank products by quantity and aggregate category revenue', async () => {
+    const snackName = `Chart Snacks ${uuid().slice(0, 5)}`;
+    const drinkName = `Chart Drinks ${uuid().slice(0, 5)}`;
+    const snacks = await mkProduct(svc, owner, { name: snackName, price: 1000, stock: 10 });
+    const drinks = await mkProduct(svc, owner, { name: drinkName, price: 2000, stock: 10 });
+    await svc.query('update public.products set category = $2 where id = $1', [snacks, 'Snacks']);
+    await svc.query('update public.products set category = $2 where id = $1', [drinks, 'Drinks']);
+    const sale = await sell(c1, [line(snacks, 2), line(drinks)], 5000);
+    assert.equal(sale.status, 201);
+
+    const report = await a.as(owner).get('/api/reports/product-sales');
+    assert.equal(report.status, 200);
+    const snackRow = report.body.data.products.find((product) => product.product_id === snacks);
+    assert.deepEqual([snackRow.product_name, snackRow.qty_sold, snackRow.total_centavos],
+      [snackName, 2, 2000]);
+    const categoryTotals = Object.fromEntries(report.body.data.categories.map((row) => [row.category, row.total_centavos]));
+    assert.equal(Number(categoryTotals.Snacks), 2000);
+    assert.equal(Number(categoryTotals.Drinks), 2000);
+    assert.equal((await a.as(c1).get('/api/reports/product-sales')).status, 403);
   });
 
   it('date filters use Philippine days, including the midnight boundary', async () => {

@@ -25,6 +25,7 @@ const OWNER_ONLY = () => [
   ['get', '/api/inventory/movements'],
   ['get', '/api/inventory/low-stock'],
   ['get', '/api/reports/daily-sales?from=2030-01-01&to=2030-01-02'],
+  ['get', '/api/reports/product-sales'],
   ['get', '/api/dashboard'],
   ['get', '/api/users'],
   ['post', '/api/users', { email: 'a@b.co', password: 'longenoughpass', full_name: 'X' }],
@@ -57,7 +58,7 @@ describe('owner-only endpoints', () => {
 
   it('are available to the owner', async () => {
     for (const path of ['/api/inventory/movements', '/api/inventory/low-stock', '/api/dashboard', '/api/users',
-      '/api/reports/daily-sales?from=2030-01-01&to=2030-01-02']) {
+      '/api/reports/daily-sales?from=2030-01-01&to=2030-01-02', '/api/reports/product-sales']) {
       assert.equal((await a.as(owner).get(path)).status, 200, path);
     }
   });

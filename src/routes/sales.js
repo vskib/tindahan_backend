@@ -8,6 +8,7 @@ const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400
 // Business days are Philippine local days (UTC+8, no DST).
 const dayStart = (ymd) => `${ymd}T00:00:00+08:00`;
 const manilaDate = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date(iso));
+const manilaToday = () => manilaDate(new Date().toISOString());
 const periodStart = (ymd, period) => {
   if (period === 'month') return `${ymd.slice(0, 7)}-01`;
   const date = new Date(`${ymd}T00:00:00Z`);
@@ -112,6 +113,72 @@ export function salesRoutes({ db, mw, config, logger }) {
     const { from, to } = req.valid.query;
     const rows = unwrap(await db.rpc('daily_sales_summary', { p_actor: req.user.id, p_from: from, p_to: to }));
     res.json({ data: rows });
+  });
+
+  r.get('/reports/product-sales', requireAuth, requireOwner, async (req, res) => {
+    const to = manilaToday();
+    const from = addDays(to, -29);
+    const afterTo = addDays(to, 1);
+    const productTotals = new Map();
+    const categoryTotals = new Map();
+    const salesPageSize = 100;
+    const itemsPageSize = 1000;
+
+    for (let salesOffset = 0; ; salesOffset += salesPageSize) {
+      const sales = unwrap(await db.from('sales').select('id')
+        .gte('created_at', dayStart(from)).lt('created_at', dayStart(afterTo))
+        .order('created_at').order('id')
+        .range(salesOffset, salesOffset + salesPageSize - 1));
+      if (sales.length === 0) break;
+      const saleIds = sales.map((sale) => sale.id);
+
+      for (let itemOffset = 0; ; itemOffset += itemsPageSize) {
+        const items = unwrap(await db.from('sale_items')
+          .select('product_id, product_name, qty, line_total_centavos')
+          .in('sale_id', saleIds).order('sale_id').order('product_id')
+          .range(itemOffset, itemOffset + itemsPageSize - 1));
+        if (items.length === 0) break;
+
+        const productIds = [...new Set(items.map((item) => item.product_id).filter(Boolean))];
+        const productsById = new Map();
+        for (let productOffset = 0; productOffset < productIds.length; productOffset += 100) {
+          const products = unwrap(await db.from('products').select('id, name, category')
+            .in('id', productIds.slice(productOffset, productOffset + 100)));
+          for (const product of products) productsById.set(product.id, product);
+        }
+
+        for (const item of items) {
+          const product = productsById.get(item.product_id);
+          const productKey = item.product_id ?? item.product_name;
+          const productTotal = productTotals.get(productKey) ?? {
+            product_id: item.product_id,
+            product_name: product?.name ?? item.product_name,
+            qty_sold: 0,
+            total_centavos: 0,
+          };
+          productTotal.qty_sold += Number(item.qty);
+          productTotal.total_centavos += Number(item.line_total_centavos);
+          productTotals.set(productKey, productTotal);
+
+          const category = product?.category?.trim() || 'Other';
+          const categoryTotal = categoryTotals.get(category) ?? { category, qty_sold: 0, total_centavos: 0 };
+          categoryTotal.qty_sold += Number(item.qty);
+          categoryTotal.total_centavos += Number(item.line_total_centavos);
+          categoryTotals.set(category, categoryTotal);
+        }
+
+        if (items.length < itemsPageSize) break;
+      }
+
+      if (sales.length < salesPageSize) break;
+    }
+
+    const products = [...productTotals.values()]
+      .sort((a, b) => b.qty_sold - a.qty_sold || b.total_centavos - a.total_centavos || a.product_name.localeCompare(b.product_name))
+      .slice(0, 10);
+    const categories = [...categoryTotals.values()]
+      .sort((a, b) => b.total_centavos - a.total_centavos || a.category.localeCompare(b.category));
+    res.json({ data: { from, to, products, categories } });
   });
 
   r.get('/reports/period-sales', requireAuth, validate({ query: periodSalesQuery }), async (req, res) => {

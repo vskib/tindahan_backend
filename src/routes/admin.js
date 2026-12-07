@@ -15,21 +15,31 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
 
   r.get('/dashboard', requireAuth, requireOwner, async (req, res) => {
     const today = manilaToday();
-    const [daily, activeProducts, low, recent] = await Promise.all([
+    const [daily, activeProducts, low, outOfStock, recent] = await Promise.all([
       db.rpc('daily_sales_summary', { p_actor: req.user.id, p_from: today, p_to: today }),
       db.from('products').select('id', { count: 'exact', head: true }).eq('is_active', true),
       db.from('low_stock_products').select('*', { count: 'exact' }).order('stock_qty').order('name').limit(10),
+      db.from('products').select('id', { count: 'exact', head: true }).eq('is_active', true).eq('stock_qty', 0),
       db.from('sales').select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name)')
         .order('created_at', { ascending: false }).limit(10),
     ]);
     const todayRow = unwrap(daily)[0];
-    unwrap({ error: activeProducts.error }); unwrap({ error: low.error }); unwrap({ error: recent.error });
+    unwrap({ error: activeProducts.error }); unwrap({ error: low.error });
+    unwrap({ error: outOfStock.error }); unwrap({ error: recent.error });
+    const activeCount = activeProducts.count ?? 0;
+    const lowCount = low.count ?? 0;
+    const outOfStockCount = outOfStock.count ?? 0;
     res.json({ data: {
       date: today,
       today_total_centavos: Number(todayRow?.total_centavos ?? 0),
       today_transactions: Number(todayRow?.txn_count ?? 0),
-      active_products: activeProducts.count ?? 0,
-      low_stock_count: low.count ?? 0,
+      active_products: activeCount,
+      low_stock_count: lowCount,
+      inventory_status: {
+        available_count: Math.max(0, activeCount - lowCount),
+        low_stock_count: Math.max(0, lowCount - outOfStockCount),
+        out_of_stock_count: outOfStockCount,
+      },
       low_stock: low.data,
       recent_sales: recent.data,
     } });
