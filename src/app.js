@@ -16,7 +16,7 @@ export function createApp({ config, db, auth, logger = console }) {
   app.use(helmet());
   app.use(cors({
     origin: (origin, cb) => cb(null, !origin || config.corsOrigins.includes(origin)),
-    methods: ['GET', 'POST', 'PUT', 'PATCH'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     allowedHeaders: ['Authorization', 'Content-Type'],
     maxAge: 600,
   }));

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { AppError, fromDbError, unwrap } from '../errors.js';
 import { paged } from '../paging.js';
-import { validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery } from '../validation.js';
+import { validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate } from '../validation.js';
 
 const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, cashier:profiles(full_name)';
 const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
@@ -49,6 +49,38 @@ export function salesRoutes({ db, mw, config, logger }) {
     const receipt = unwrap(await db.rpc('get_checkout_result', {
       p_cashier_id: req.user.id, p_idempotency_key: req.valid.params.key }));
     res.json({ committed: receipt != null, receipt: receipt ? withStore(receipt) : null });
+  });
+
+  // ---- Owner business expenses (separate from product cost / inventory purchases) ----
+  r.get('/expenses', requireAuth, requireOwner, validate({ query: rangeQuery }), async (req, res) => {
+    const { from, to } = req.valid.query;
+    if (to < from) throw new AppError(400, 'INVALID_DATE_RANGE', 'The end date is before the start date.');
+    const rows = unwrap(await db.from('business_expenses')
+      .select('id, expense_date, description, amount_centavos, created_at')
+      .eq('owner_id', req.user.id)
+      .gte('expense_date', from).lte('expense_date', to)
+      .order('expense_date', { ascending: false }).order('created_at', { ascending: false }));
+    res.json({ data: rows });
+  });
+
+  r.post('/expenses', requireAuth, requireOwner, validate({ body: expenseCreate }), async (req, res) => {
+    const b = req.valid.body;
+    const rows = unwrap(await db.from('business_expenses').insert({
+      owner_id: req.user.id,
+      expense_date: b.expense_date,
+      description: b.description,
+      amount_centavos: b.amount_centavos,
+    }).select('id, expense_date, description, amount_centavos, created_at'));
+    res.status(201).json({ data: rows[0] });
+  });
+
+  r.delete('/expenses/:id', requireAuth, requireOwner, validate({ params: idParam }), async (req, res) => {
+    const result = await db.from('business_expenses')
+      .delete({ count: 'exact' })
+      .eq('id', req.valid.params.id)
+      .eq('owner_id', req.user.id);
+    if (result.error) throw fromDbError(result.error) ?? new AppError(500, 'EXPENSE_DELETE_FAILED', 'The expense could not be deleted.');
+    res.status(204).send();
   });
 
   // ---- Sales history ----
@@ -131,6 +163,7 @@ export function salesRoutes({ db, mw, config, logger }) {
         const total = totals.get(bucket) ?? {
           txn_count: 0, total_centavos: 0, qty_sold: 0,
           estimated_gross_profit_centavos: 0, profit_complete: true,
+          expense_total_centavos: 0,
         };
         total.txn_count += 1;
         total.total_centavos += Number(sale.total_centavos);
@@ -148,12 +181,38 @@ export function salesRoutes({ db, mw, config, logger }) {
       if (sales.length < pageSize) break;
     }
 
+    if (owner) {
+      const expenses = unwrap(await db.from('business_expenses')
+        .select('expense_date, amount_centavos')
+        .eq('owner_id', req.user.id)
+        .gte('expense_date', from).lte('expense_date', to));
+      for (const expense of expenses) {
+        const bucket = periodStart(expense.expense_date, period);
+        const total = totals.get(bucket) ?? {
+          txn_count: 0, total_centavos: 0, qty_sold: 0,
+          estimated_gross_profit_centavos: 0, profit_complete: true,
+          expense_total_centavos: 0,
+        };
+        total.expense_total_centavos += Number(expense.amount_centavos);
+        totals.set(bucket, total);
+      }
+    }
+
     const data = [...totals].sort(([a], [b]) => a.localeCompare(b))
       .map(([period_start, total]) => {
-        const row = { period_start, txn_count: total.txn_count, total_centavos: total.total_centavos, qty_sold: total.qty_sold };
+        const row = {
+          period_start,
+          txn_count: total.txn_count,
+          total_centavos: total.total_centavos,
+          qty_sold: total.qty_sold,
+        };
         if (owner) {
           row.estimated_gross_profit_centavos = total.estimated_gross_profit_centavos;
           row.profit_complete = total.profit_complete;
+          row.expense_total_centavos = total.expense_total_centavos;
+          row.net_profit_centavos = total.profit_complete
+            ? total.estimated_gross_profit_centavos - total.expense_total_centavos
+            : null;
         }
         return row;
       });

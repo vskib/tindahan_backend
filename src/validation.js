@@ -67,6 +67,12 @@ export const stockAdjustment = z.strictObject({
   note: z.string().trim().max(500).optional(),
 });
 
+export const expenseCreate = z.strictObject({
+  expense_date: ymd,
+  description: name,
+  amount_centavos: centavos,
+});
+
 // Strict on purpose: prices or totals sent by the browser are rejected, not silently ignored.
 export const checkoutBody = z.strictObject({
   idempotency_key: id,
