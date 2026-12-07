@@ -22,6 +22,8 @@ const int = (min, max) => z.number().int().min(min).max(max);       // no coerci
 const centavos = int(1, 100_000_000);                                // up to PHP 1,000,000.00
 const name = z.string().trim().min(1, 'Required').max(120);
 const barcode = z.string().trim().max(64).nullable().transform((v) => (v ? v : null));
+const category = z.string().trim().max(50).transform((v) => (v ? v : 'Other'));
+const categoryOptional = z.string().trim().max(50).transform((v) => (v ? v : 'Other')).optional();
 const imagePath = z.string().max(100).regex(/^products\/[a-z0-9-]+\.(jpg|png|webp)$/i).nullable();
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((s) => {
   const d = new Date(`${s}T00:00:00Z`);
@@ -39,6 +41,7 @@ export const productListQuery = z.object({
   ...pageQuery,
   search: z.string().trim().max(100).optional(),
   status: z.enum(['active', 'archived', 'all']).default('active'),
+  category: z.string().trim().max(50).optional(),
 });
 export const barcodeLookupQuery = z.object({ barcode: z.string().trim().min(1).max(64) });
 export const movementsQuery = z.object({ ...pageQuery, productId: id.optional() });
@@ -49,6 +52,7 @@ export const periodSalesQuery = z.object({ from: ymd, to: ymd, period: z.enum(['
 export const productCreate = z.strictObject({
   name,
   barcode: barcode.optional(),
+  category: category.default('Other'),
   image_path: imagePath.optional(),
   price_centavos: centavos,
   cost_centavos: int(0, 100_000_000),
@@ -59,6 +63,7 @@ export const productCreate = z.strictObject({
 export const productUpdate = z.strictObject({
   name,
   barcode,
+  category: categoryOptional,
   image_path: imagePath.optional(),
   price_centavos: centavos,
   cost_centavos: int(0, 100_000_000).optional(),

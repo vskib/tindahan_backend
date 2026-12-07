@@ -16,11 +16,12 @@ const create = (body) => a.as(owner).post('/api/products').send({
 
 describe('creating and updating products', () => {
   it('creates a product with stock, cost and an audit movement', async () => {
-    const r = await create({ name: `${tag} Lucky Me`, barcode: `${tag}-001` });
+    const r = await create({ name: `${tag} Lucky Me`, barcode: `${tag}-001`, category: 'Snacks' });
     assert.equal(r.status, 201);
     assert.equal(r.body.data.stock_qty, 10);
     assert.equal(r.body.data.cost_centavos, 1000);
     assert.equal(r.body.data.barcode, `${tag}-001`);
+    assert.equal(r.body.data.category, 'Snacks');
     const mv = await a.as(owner).get(`/api/inventory/movements?productId=${r.body.data.id}`);
     assert.equal(mv.body.total, 1);
     assert.equal(mv.body.data[0].reason, 'initial_stock');
@@ -54,12 +55,12 @@ describe('creating and updating products', () => {
   });
 
   it('PUT changes details but never stock; omitted cost is left alone', async () => {
-    const p = (await create({ name: `${tag} Edit`, price_centavos: 1000, cost_centavos: 700, initial_stock: 8 })).body.data;
+    const p = (await create({ name: `${tag} Edit`, price_centavos: 1000, cost_centavos: 700, initial_stock: 8, category: 'Snacks' })).body.data;
     const r = await a.as(owner).put(`/api/products/${p.id}`).send({
-      name: `${tag} Edited`, barcode: null, price_centavos: 1200, low_stock_threshold: 2 });
+      name: `${tag} Edited`, barcode: null, category: 'Household', price_centavos: 1200, low_stock_threshold: 2 });
     assert.equal(r.status, 200);
-    assert.deepEqual([r.body.data.name, r.body.data.price_centavos, r.body.data.stock_qty, r.body.data.cost_centavos, r.body.data.low_stock_threshold],
-      [`${tag} Edited`, 1200, 8, 700, 2]);
+    assert.deepEqual([r.body.data.name, r.body.data.category, r.body.data.price_centavos, r.body.data.stock_qty, r.body.data.cost_centavos, r.body.data.low_stock_threshold],
+      [`${tag} Edited`, 'Household', 1200, 8, 700, 2]);
     const sneaky = await a.as(owner).put(`/api/products/${p.id}`).send({
       name: 'x', barcode: null, price_centavos: 100, low_stock_threshold: 1, stock_qty: 9999 });
     assert.equal(sneaky.status, 400);
