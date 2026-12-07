@@ -10,4 +10,4 @@ The service role key has full database access. Keep it on the backend host, out 
 
 ## Database setup
 
-The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense and product-image migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone.
+The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense, product-image, category, and pack-pricing migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone. Pack pricing can be configured on products; the externally managed `checkout_sale` function must also be updated before pack sales can be completed in the POS.

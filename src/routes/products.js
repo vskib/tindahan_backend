@@ -5,7 +5,7 @@ import {
   validate, idParam, productListQuery, barcodeLookupQuery, movementsQuery, productCreate, productUpdate, stockAdjustment,
 } from '../validation.js';
 
-const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
+const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, pack_size, pack_price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
 
 /** Keep only characters that are safe inside a PostgREST filter value (no commas, parens, quotes, wildcards). */
 export const cleanSearch = (s) => s.replace(/[^\p{L}\p{N} .\-'&/#]/gu, '').trim();
@@ -64,6 +64,8 @@ export function productRoutes({ db, mw }) {
     unwrap(await db.from('products').update({
       category: b.category,
       image_path: b.image_path ?? null,
+      pack_size: b.pack_size ?? null,
+      pack_price_centavos: b.pack_price_centavos ?? null,
     }).eq('id', out.id));
     const row = unwrap(await db.from('products').select(PRODUCT_COLS).eq('id', out.id).single());
     res.status(201).json({ data: (await withCosts([row]))[0] });
@@ -81,6 +83,12 @@ export function productRoutes({ db, mw }) {
     }
     if (Object.hasOwn(b, 'category')) {
       unwrap(await db.from('products').update({ category: b.category }).eq('id', id));
+    }
+    if (Object.hasOwn(b, 'pack_size') || Object.hasOwn(b, 'pack_price_centavos')) {
+      unwrap(await db.from('products').update({
+        pack_size: b.pack_size ?? null,
+        pack_price_centavos: b.pack_price_centavos ?? null,
+      }).eq('id', id));
     }
     const row = unwrap(await db.from('products').select(PRODUCT_COLS).eq('id', id).single());
     res.json({ data: (await withCosts([row]))[0] });

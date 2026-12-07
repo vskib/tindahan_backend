@@ -25,6 +25,11 @@ const barcode = z.string().trim().max(64).nullable().transform((v) => (v ? v : n
 const category = z.string().trim().max(50).transform((v) => (v ? v : 'Other'));
 const categoryOptional = z.string().trim().max(50).transform((v) => (v ? v : 'Other')).optional();
 const imagePath = z.string().max(100).regex(/^products\/[a-z0-9-]+\.(jpg|png|webp)$/i).nullable();
+const packSize = int(2, 9999).nullable().optional();
+const packPrice = int(1, 100_000_000).nullable().optional();
+const validPackPair = ({ pack_size, pack_price_centavos }) =>
+  (pack_size == null && pack_price_centavos == null)
+  || (pack_size != null && pack_price_centavos != null);
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((s) => {
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s);
@@ -55,10 +60,12 @@ export const productCreate = z.strictObject({
   category: category.default('Other'),
   image_path: imagePath.optional(),
   price_centavos: centavos,
+  pack_size: packSize,
+  pack_price_centavos: packPrice,
   cost_centavos: int(0, 100_000_000),
   initial_stock: int(0, 1_000_000).default(0),
   low_stock_threshold: int(0, 1_000_000).default(5),
-});
+}).refine(validPackPair, { path: ['pack_price_centavos'], message: 'Set both pack size and pack price, or leave both empty.' });
 // PUT is a full replace of these fields. Stock is NOT editable here; use stock adjustments.
 export const productUpdate = z.strictObject({
   name,
@@ -66,9 +73,11 @@ export const productUpdate = z.strictObject({
   category: categoryOptional,
   image_path: imagePath.optional(),
   price_centavos: centavos,
+  pack_size: packSize,
+  pack_price_centavos: packPrice,
   cost_centavos: int(0, 100_000_000).optional(),
   low_stock_threshold: int(0, 1_000_000),
-});
+}).refine(validPackPair, { path: ['pack_price_centavos'], message: 'Set both pack size and pack price, or leave both empty.' });
 export const stockAdjustment = z.strictObject({
   delta: int(-1_000_000, 1_000_000).refine((n) => n !== 0, 'Cannot be zero'),
   reason: z.enum(['new_delivery', 'damaged', 'expired', 'stock_count_correction', 'other']),
