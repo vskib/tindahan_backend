@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { AppError, unwrap } from '../errors.js';
 import { paged } from '../paging.js';
 import {
-  validate, idParam, productListQuery, barcodeLookupQuery, movementsQuery, productCreate, productUpdate, stockAdjustment,
+  validate, idParam, productListQuery, barcodeLookupQuery, movementsQuery, productCreate, productUpdate, stockAdjustment, categoryCreate,
 } from '../validation.js';
 
 const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, sale_mode, pack_size, pack_price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
@@ -21,6 +21,31 @@ export function productRoutes({ db, mw }) {
     const map = new Map(costs.map((c) => [c.product_id, c.cost_centavos]));
     return rows.map((p) => ({ ...p, cost_centavos: map.get(p.id) ?? null }));
   }
+
+  r.get('/product-categories', requireAuth, async (req, res) => {
+    const rows = unwrap(await db.from('product_categories').select('id, name').order('name'));
+    res.json({ data: rows });
+  });
+
+  r.post('/product-categories', requireAuth, requireOwner,
+    validate({ body: categoryCreate }), async (req, res) => {
+      const name = req.valid.body.name;
+      const existing = unwrap(await db.from('product_categories').select('id')
+        .ilike('name', name).maybeSingle());
+      if (existing) throw new AppError(409, 'DUPLICATE_CATEGORY', 'A category with this name already exists.');
+      const row = unwrap(await db.from('product_categories').insert({ name }).select('id, name').single());
+      res.status(201).json({ data: row });
+    });
+
+  r.delete('/product-categories/:id', requireAuth, requireOwner,
+    validate({ params: idParam }), async (req, res) => {
+      const category = unwrap(await db.from('product_categories').select('id, name')
+        .eq('id', req.valid.params.id).maybeSingle());
+      if (!category) throw new AppError(404, 'NOT_FOUND', 'Category not found.');
+      unwrap(await db.from('products').update({ category: null }).eq('category', category.name));
+      unwrap(await db.from('product_categories').delete().eq('id', category.id));
+      res.json({ data: { id: category.id, name: category.name } });
+    });
 
   r.get('/products', requireAuth, validate({ query: productListQuery }), async (req, res) => {
     const { page, pageSize, search, status, category } = req.valid.query;

@@ -22,8 +22,8 @@ const int = (min, max) => z.number().int().min(min).max(max);       // no coerci
 const centavos = int(1, 100_000_000);                                // up to PHP 1,000,000.00
 const name = z.string().trim().min(1, 'Required').max(120);
 const barcode = z.string().trim().max(64).nullable().transform((v) => (v ? v : null));
-const category = z.string().trim().max(50).transform((v) => (v ? v : 'Other'));
-const categoryOptional = z.string().trim().max(50).transform((v) => (v ? v : 'Other')).optional();
+const category = z.string().trim().min(1, 'Required').max(50).nullable();
+const categoryOptional = z.string().trim().min(1, 'Required').max(50).nullable().optional();
 const imagePath = z.string().max(100).regex(/^products\/[a-z0-9-]+\.(jpg|png|webp)$/i).nullable();
 const packSize = int(2, 9999).nullable().optional();
 const packPrice = int(1, 100_000_000).nullable().optional();
@@ -61,7 +61,7 @@ export const periodSalesQuery = z.object({ from: ymd, to: ymd, period: z.enum(['
 export const productCreate = z.strictObject({
   name,
   barcode: barcode.optional(),
-  category: category.default('Other'),
+  category: category.optional().nullable(),
   image_path: imagePath.optional(),
   price_centavos: centavos,
   sale_mode: saleMode.default('individual'),
@@ -97,6 +97,10 @@ export const stockAdjustment = z.strictObject({
   delta: int(-1_000_000, 1_000_000).refine((n) => n !== 0, 'Cannot be zero'),
   reason: z.enum(['new_delivery', 'damaged', 'expired', 'stock_count_correction', 'other']),
   note: z.string().trim().max(500).optional(),
+});
+
+export const categoryCreate = z.strictObject({
+  name: z.string().trim().min(1, 'Required').max(50, 'Category is too long (50 characters max).'),
 });
 
 export const expenseCreate = z.strictObject({

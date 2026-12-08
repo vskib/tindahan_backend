@@ -160,7 +160,7 @@ export function salesRoutes({ db, mw, config, logger }) {
           productTotal.total_centavos += Number(item.line_total_centavos);
           productTotals.set(productKey, productTotal);
 
-          const category = product?.category?.trim() || 'Other';
+          const category = product?.category?.trim() || 'Uncategorized';
           const categoryTotal = categoryTotals.get(category) ?? { category, qty_sold: 0, total_centavos: 0 };
           categoryTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
           categoryTotal.total_centavos += Number(item.line_total_centavos);
