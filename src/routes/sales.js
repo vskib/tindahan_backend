@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { AppError, fromDbError, unwrap } from '../errors.js';
 import { paged } from '../paging.js';
-import { validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate } from '../validation.js';
+import {
+  validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate,
+  customerCreate, customerUpdate, creditPayment,
+} from '../validation.js';
 
-const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, cashier:profiles(full_name)';
+const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, payment_method, customer_id, cashier:profiles(full_name), customer:customers(name)';
 const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 // Business days are Philippine local days (UTC+8, no DST).
 const dayStart = (ymd) => `${ymd}T00:00:00+08:00`;
@@ -21,12 +24,13 @@ export function salesRoutes({ db, mw, config, logger }) {
   const { requireAuth, requireOwner } = mw;
   const withStore = (receipt) => ({ ...receipt, store_name: config.storeName });
 
-  // ---- Checkout: the browser sends only product ids, quantities, cash and an idempotency key. ----
+  // ---- Checkout: prices are still resolved by the database; payment type and customer are explicit. ----
   r.post('/checkout', requireAuth, mw.limiters.checkout, validate({ body: checkoutBody }), async (req, res) => {
     const b = req.valid.body;
-    const { data, error } = await db.rpc('checkout_sale', {
+    const { data, error } = await db.rpc('checkout_sale_tindahan', {
       p_cashier_id: req.user.id, p_idempotency_key: b.idempotency_key,
       p_items: b.items, p_cash_received_centavos: b.cash_received_centavos,
+      p_payment_method: b.payment_method, p_customer_id: b.customer_id ?? null,
     });
     if (error) {
       const known = fromDbError(error);
@@ -44,10 +48,92 @@ export function salesRoutes({ db, mw, config, logger }) {
     res.status(data.replayed ? 200 : 201).json({ data: withStore(data) });
   });
 
+  r.get('/customers', requireAuth, async (req, res) => {
+    const customers = unwrap(await db.from('customers')
+      .select('id, name, nickname_address, credit_limit_centavos, created_at')
+      .order('name').order('id'));
+    const balances = unwrap(await db.rpc('customer_credit_balances'));
+    const balanceByCustomer = new Map(balances.map((row) => [row.customer_id, Number(row.outstanding_centavos)]));
+    res.json({ data: customers.map((customer) => ({
+      ...customer, outstanding_centavos: balanceByCustomer.get(customer.id) ?? 0,
+    })) });
+  });
+
+  r.post('/customers', requireAuth, validate({ body: customerCreate }), async (req, res) => {
+    const b = req.valid.body;
+    const rows = unwrap(await db.from('customers').insert({
+      name: b.name, nickname_address: b.nickname_address,
+      credit_limit_centavos: b.credit_limit_centavos,
+    }).select('id, name, nickname_address, credit_limit_centavos, created_at'));
+    res.status(201).json({ data: { ...rows[0], outstanding_centavos: 0 } });
+  });
+
+  r.patch('/customers/:id', requireAuth,
+    validate({ params: idParam, body: customerUpdate }), async (req, res) => {
+      const { data, error } = await db.from('customers').update(req.valid.body)
+        .eq('id', req.valid.params.id)
+        .select('id, name, nickname_address, credit_limit_centavos, created_at')
+        .maybeSingle();
+      unwrap({ error });
+      if (!data) throw new AppError(404, 'NOT_FOUND', 'Customer not found.');
+      res.json({ data });
+    });
+
+  r.get('/customers/:id/credit', requireAuth, validate({ params: idParam }), async (req, res) => {
+    const customer = unwrap(await db.from('customers')
+      .select('id, name, nickname_address, credit_limit_centavos, created_at')
+      .eq('id', req.valid.params.id).maybeSingle());
+    if (!customer) throw new AppError(404, 'NOT_FOUND', 'Customer not found.');
+    const sales = unwrap(await db.from('sales')
+      .select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name), items:sale_items(product_id, product_name, qty, unit_price_centavos, line_total_centavos, sale_unit, units_per_sale)')
+      .eq('customer_id', customer.id).eq('payment_method', 'utang')
+      .order('created_at', { ascending: false }));
+    const ledger = sales.length
+      ? unwrap(await db.from('credit_ledger')
+        .select('id, sale_id, entry_type, payment_method, amount_centavos, created_at, cashier:profiles(full_name)')
+        .in('sale_id', sales.map((sale) => sale.id))
+        .order('created_at', { ascending: false }))
+      : [];
+    const entriesBySale = new Map();
+    for (const entry of ledger) {
+      const entries = entriesBySale.get(entry.sale_id) ?? [];
+      entries.push(entry);
+      entriesBySale.set(entry.sale_id, entries);
+    }
+    const history = sales.map((sale) => {
+      const entries = entriesBySale.get(sale.id) ?? [];
+      const paid = entries.filter((entry) => entry.entry_type === 'payment')
+        .reduce((sum, entry) => sum + Number(entry.amount_centavos), 0);
+      return {
+        ...sale,
+        items: [...(sale.items ?? [])].sort((a, b) => a.product_name.localeCompare(b.product_name)),
+        paid_centavos: paid,
+        balance_centavos: Math.max(0, Number(sale.total_centavos) - paid),
+        payments: entries.filter((entry) => entry.entry_type === 'payment'),
+      };
+    });
+    res.json({ data: {
+      customer: { ...customer, outstanding_centavos: history.reduce((sum, sale) => sum + sale.balance_centavos, 0) },
+      sales: history,
+    } });
+  });
+
+  r.post('/customers/:id/payments', requireAuth, mw.limiters.checkout,
+    validate({ params: idParam, body: creditPayment }), async (req, res) => {
+      const b = req.valid.body;
+      const { data, error } = await db.rpc('record_credit_payment', {
+        p_cashier_id: req.user.id, p_customer_id: req.valid.params.id,
+        p_sale_id: b.sale_id, p_amount_centavos: b.amount_centavos,
+        p_payment_method: b.payment_method,
+        p_idempotency_key: b.idempotency_key,
+      });
+      res.status(201).json({ data: unwrap({ data, error }) });
+    });
+
   // "Did my checkout commit?" Only committed sales are visible. committed:false means nothing is saved so far;
   // if the original request is still running, re-sending the SAME key waits for it and returns that sale.
   r.get('/checkout/:key', requireAuth, validate({ params: keyParam }), async (req, res) => {
-    const receipt = unwrap(await db.rpc('get_checkout_result', {
+    const receipt = unwrap(await db.rpc('get_tindahan_checkout_result', {
       p_cashier_id: req.user.id, p_idempotency_key: req.valid.params.key }));
     res.json({ committed: receipt != null, receipt: receipt ? withStore(receipt) : null });
   });
@@ -199,11 +285,12 @@ export function salesRoutes({ db, mw, config, logger }) {
       const saleItems = saleIds.length
         ? unwrap(await db.from('sale_items').select('sale_id, product_id, qty, units_per_sale').in('sale_id', saleIds))
         : [];
+      const trackedProductIds = [...new Set(saleItems.map((item) => item.product_id).filter(Boolean))];
       // Cost data is private to owners. Cashiers may see their own sales summary,
       // but their response must never include cost-derived margin information.
-      const productCosts = owner && saleItems.length
+      const productCosts = owner && trackedProductIds.length
         ? unwrap(await db.from('product_costs').select('product_id, cost_centavos')
-          .in('product_id', [...new Set(saleItems.map((item) => item.product_id))]))
+          .in('product_id', trackedProductIds))
         : [];
       const productCostMap = new Map(productCosts.map((row) => [row.product_id, Number(row.cost_centavos || 0)]));
       const itemQtyBySale = new Map();

@@ -112,8 +112,32 @@ export const expenseCreate = z.strictObject({
 // Strict on purpose: prices or totals sent by the browser are rejected, not silently ignored.
 export const checkoutBody = z.strictObject({
   idempotency_key: id,
-  items: z.array(z.strictObject({ product_id: id, qty: int(1, 9999) })).min(1).max(100),
+  items: z.array(z.union([
+    z.strictObject({ product_id: id, qty: int(1, 9999) }),
+    z.strictObject({ custom_name: name, custom_amount_centavos: int(1, 100_000_000) }),
+  ])).min(1).max(100),
   cash_received_centavos: int(1, 100_000_000_000),
+  payment_method: z.enum(['cash', 'ewallet', 'utang']).default('cash'),
+  customer_id: id.nullable().optional(),
+}).refine((value) => (value.payment_method === 'utang') === Boolean(value.customer_id), {
+  path: ['customer_id'],
+  message: 'Choose a customer for an Utang sale.',
+});
+export const customerCreate = z.strictObject({
+  name,
+  nickname_address: z.string().trim().max(160).default(''),
+  credit_limit_centavos: int(0, 100_000_000).nullable().default(null),
+});
+export const customerUpdate = z.strictObject({
+  name: name.optional(),
+  nickname_address: z.string().trim().max(160).optional(),
+  credit_limit_centavos: int(0, 100_000_000).nullable().optional(),
+}).refine((value) => Object.keys(value).length > 0, 'Nothing to update');
+export const creditPayment = z.strictObject({
+  sale_id: id,
+  amount_centavos: int(1, 100_000_000),
+  payment_method: z.enum(['cash', 'ewallet']).default('cash'),
+  idempotency_key: id,
 });
 
 export const userCreate = z.strictObject({

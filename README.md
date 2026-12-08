@@ -10,4 +10,4 @@ The service role key has full database access. Keep it on the backend host, out 
 
 ## Database setup
 
-The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense, product-image, category, product sale-mode, and bundle-checkout migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone. Apply the migrations to the existing core schema to configure individual or bundle products and enable bundle pricing with piece-level stock deduction.
+The API expects its Supabase schema, row policies, and database functions to be installed before use. This checkout includes incremental business-expense, product-image, category, product sale-mode, bundle-checkout, and Utang/Lista migrations, but not the complete core schema, so a new database cannot be initialized from this repository alone. Apply the migrations in order to the existing core schema. Migration `008_add_utang_customers.sql` adds customer credit accounts, partial-payment ledger entries, payment methods, and custom-price checkout lines.

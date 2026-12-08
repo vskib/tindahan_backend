@@ -18,6 +18,10 @@ const BUSINESS = {
   FORBIDDEN: () => [403, 'You are not allowed to do that.'],
   INVALID_CART: () => [400, 'The cart is not valid.'],
   INVALID_CASH: () => [400, 'The cash amount is not valid.'],
+  INVALID_PAYMENT_METHOD: () => [400, 'Choose Cash, GCash / Maya, or Utang.'],
+  INVALID_CUSTOMER: () => [404, 'Choose an existing customer for an Utang sale.'],
+  INVALID_CREDIT_SALE: () => [404, 'That unpaid sale was not found for this customer.'],
+  INVALID_PAYMENT: () => [400, 'Enter a valid payment amount.'],
   INVALID_QUANTITY: () => [400, 'That quantity is not valid for this change.'],
   INVALID_REASON: () => [400, 'Please choose a valid reason.'],
   NOTE_REQUIRED: () => [400, 'Please add a note explaining this change.'],
@@ -39,6 +43,8 @@ const BUSINESS = {
   INSUFFICIENT_CASH: (d) => [422, d.total_centavos
     ? `Cash received (${peso(d.cash_received_centavos)}) is less than the total (${peso(d.total_centavos)}).`
     : 'Cash received is less than the total.'],
+  CREDIT_LIMIT_EXCEEDED: (d) => [422, `This sale exceeds the customer's credit limit. Outstanding: ${peso(d.outstanding_centavos)}; limit: ${peso(d.credit_limit_centavos)}.`],
+  PAYMENT_EXCEEDS_BALANCE: (d) => [422, `Payment is more than the remaining balance (${peso(d.balance_centavos)}).`],
 };
 
 /** Convert a Supabase/PostgREST error into an AppError if it is a known business error, else null. */
