@@ -56,7 +56,12 @@ export const barcodeLookupQuery = z.object({ barcode: z.string().trim().min(1).m
 export const movementsQuery = z.object({ ...pageQuery, productId: id.optional() });
 export const salesQuery = z.object({ ...pageQuery, from: ymd.optional(), to: ymd.optional() });
 export const rangeQuery = z.object({ from: ymd, to: ymd });
-export const periodSalesQuery = z.object({ from: ymd, to: ymd, period: z.enum(['week', 'month']) });
+export const cashDrawerQuery = z.object({ date: ymd });
+export const cashDrawerUpdate = z.strictObject({
+  opening_cash_centavos: int(0, 100_000_000_000).optional(),
+  counted_cash_centavos: int(0, 100_000_000_000).nullable().optional(),
+}).refine((value) => Object.keys(value).length > 0, 'Nothing to update');
+export const periodSalesQuery = z.object({ from: ymd, to: ymd, period: z.enum(['day', 'week', 'month']) });
 
 export const productCreate = z.strictObject({
   name,

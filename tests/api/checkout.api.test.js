@@ -224,6 +224,48 @@ describe('ambiguous network failures never create a false success or a double sa
 });
 
 describe('sales history, receipts and daily totals', () => {
+  it('persists opening and counted drawer cash and reconciles cash sales and expenses', async () => {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
+    const initial = await a.as(c1).get(`/api/cash-drawer?date=${today}`);
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.data.opening_cash_centavos, 0);
+
+    const opening = await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ opening_cash_centavos: 50000 });
+    assert.equal(opening.status, 200);
+    assert.equal(opening.body.data.opening_cash_centavos, 50000);
+
+    const product = await mkProduct(svc, owner, { name: 'Drawer Test Product', price: 2500, stock: 5 });
+    assert.equal((await sell(c1, [line(product)], 5000)).status, 201);
+    const expense = await a.as(owner).post('/api/expenses').send({
+      expense_date: today, description: 'Drawer test expense', amount_centavos: 500,
+    });
+    assert.equal(expense.status, 201);
+
+    const current = (await a.as(c1).get(`/api/cash-drawer?date=${today}`)).body.data;
+    assert.equal(current.expected_cash_centavos,
+      current.opening_cash_centavos + current.cash_sales_centavos + current.hulog_cash_centavos - current.cash_expenses_centavos);
+    assert.equal(current.opening_cash_centavos, 50000);
+
+    const count = await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ counted_cash_centavos: current.expected_cash_centavos + 100 });
+    assert.equal(count.body.data.counted_cash_centavos, current.expected_cash_centavos + 100);
+    const changedOpening = await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ opening_cash_centavos: 60000 });
+    assert.equal(changedOpening.body.data.counted_cash_centavos, null);
+    assert.equal((await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ opening_cash_centavos: -1 })).status, 400);
+  });
+
+  it('adds payment totals, best sellers, and low-stock products to the existing period report', async () => {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
+    const product = await mkProduct(svc, owner, { name: 'Report Detail Product', price: 2500, cost: 1500, stock: 1 });
+    const sale = await sell(c1, [line(product)], 5000);
+    assert.equal(sale.status, 201);
+
+    const response = await a.as(owner).get(`/api/reports/period-sales?from=${today}&to=${today}&period=day`);
+    assert.equal(response.status, 200);
+    assert.ok(response.body.reconciliation.cash_sales_centavos >= 2500);
+    assert.ok(response.body.top_products.some((row) => row.product_name === 'Report Detail Product'));
+    assert.ok(response.body.low_stock.some((row) => row.name === 'Report Detail Product'));
+  });
+
   it('historical receipts stay accurate after the product is renamed, repriced and archived', async () => {
     const p = await mkProduct(svc, owner, { name: 'Before Name', price: 1000, stock: 10 });
     const sale = (await sell(c1, [line(p, 2)], 5000)).body.data;

@@ -3,7 +3,7 @@ import { AppError, fromDbError, unwrap } from '../errors.js';
 import { paged } from '../paging.js';
 import {
   validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate,
-  customerCreate, customerUpdate, creditPayment,
+  customerCreate, customerUpdate, creditPayment, cashDrawerQuery, cashDrawerUpdate,
 } from '../validation.js';
 
 const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, payment_method, customer_id, cashier:profiles(full_name), customer:customers(name)';
@@ -13,6 +13,7 @@ const dayStart = (ymd) => `${ymd}T00:00:00+08:00`;
 const manilaDate = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date(iso));
 const manilaToday = () => manilaDate(new Date().toISOString());
 const periodStart = (ymd, period) => {
+  if (period === 'day') return ymd;
   if (period === 'month') return `${ymd.slice(0, 7)}-01`;
   const date = new Date(`${ymd}T00:00:00Z`);
   const mondayOffset = (date.getUTCDay() + 6) % 7;
@@ -170,6 +171,64 @@ export function salesRoutes({ db, mw, config, logger }) {
     res.status(204).send();
   });
 
+  r.get('/cash-drawer', requireAuth, validate({ query: cashDrawerQuery }), async (req, res) => {
+    const { date } = req.valid.query;
+    const [drawer, sales, payments, expenses] = await Promise.all([
+      db.from('cash_drawers').select('business_date, opening_cash_centavos, counted_cash_centavos, updated_by, updated_at')
+        .eq('business_date', date).maybeSingle(),
+      db.from('sales').select('total_centavos, payment_method')
+        .gte('created_at', dayStart(date)).lt('created_at', dayStart(addDays(date, 1))),
+      db.from('credit_ledger').select('payment_method, amount_centavos')
+        .eq('entry_type', 'payment')
+        .gte('created_at', dayStart(date)).lt('created_at', dayStart(addDays(date, 1))),
+      db.from('business_expenses').select('amount_centavos').eq('expense_date', date),
+    ]);
+    const record = unwrap(drawer);
+    const saleRows = unwrap(sales);
+    const paymentRows = unwrap(payments);
+    const expenseRows = unwrap(expenses);
+    const totals = { cash_sales_centavos: 0, ewallet_sales_centavos: 0, utang_charged_centavos: 0, hulog_cash_centavos: 0, hulog_ewallet_centavos: 0 };
+    for (const sale of saleRows) {
+      const method = sale.payment_method ?? 'cash';
+      if (method === 'cash') totals.cash_sales_centavos += Number(sale.total_centavos ?? 0);
+      else if (method === 'ewallet') totals.ewallet_sales_centavos += Number(sale.total_centavos ?? 0);
+      else if (method === 'utang') totals.utang_charged_centavos += Number(sale.total_centavos ?? 0);
+    }
+    for (const payment of paymentRows) {
+      if (payment.payment_method === 'cash') totals.hulog_cash_centavos += Number(payment.amount_centavos ?? 0);
+      else if (payment.payment_method === 'ewallet') totals.hulog_ewallet_centavos += Number(payment.amount_centavos ?? 0);
+    }
+    const openingCash = Number(record?.opening_cash_centavos ?? 0);
+    const expenseTotal = expenseRows.reduce((sum, expense) => sum + Number(expense.amount_centavos ?? 0), 0);
+    res.json({ data: {
+      date,
+      opening_cash_centavos: openingCash,
+      counted_cash_centavos: record?.counted_cash_centavos == null ? null : Number(record.counted_cash_centavos),
+      ...totals,
+      cash_expenses_centavos: expenseTotal,
+      expected_cash_centavos: openingCash + totals.cash_sales_centavos + totals.hulog_cash_centavos - expenseTotal,
+    } });
+  });
+
+  r.put('/cash-drawer', requireAuth, validate({ query: cashDrawerQuery, body: cashDrawerUpdate }), async (req, res) => {
+    const { date } = req.valid.query;
+    const update = req.valid.body;
+    const values = {
+      business_date: date,
+      updated_by: req.user.id,
+      updated_at: new Date().toISOString(),
+    };
+    if (update.opening_cash_centavos !== undefined) {
+      values.opening_cash_centavos = update.opening_cash_centavos;
+      values.counted_cash_centavos = update.counted_cash_centavos ?? null;
+    } else if (update.counted_cash_centavos !== undefined) {
+      values.counted_cash_centavos = update.counted_cash_centavos;
+    }
+    const rows = unwrap(await db.from('cash_drawers').upsert(values, { onConflict: 'business_date' })
+      .select('business_date, opening_cash_centavos, counted_cash_centavos, updated_by, updated_at'));
+    res.json({ data: rows[0] });
+  });
+
   // ---- Sales history ----
   r.get('/sales', requireAuth, validate({ query: salesQuery }), async (req, res) => {
     const { page, pageSize, from, to } = req.valid.query;
@@ -273,9 +332,18 @@ export function salesRoutes({ db, mw, config, logger }) {
     if (to < from) throw new AppError(400, 'INVALID_DATE_RANGE', 'The end date is before the start date.');
 
     const totals = new Map();
+    const reconciliation = {
+      cash_sales_centavos: 0,
+      ewallet_sales_centavos: 0,
+      utang_charged_centavos: 0,
+      hulog_cash_centavos: 0,
+      hulog_ewallet_centavos: 0,
+      business_expenses_centavos: 0,
+    };
+    const productTotals = new Map();
     const pageSize = 100;
     for (let offset = 0; ; offset += pageSize) {
-      let query = db.from('sales').select('id, created_at, total_centavos')
+      let query = db.from('sales').select('id, created_at, total_centavos, payment_method')
         .gte('created_at', dayStart(from)).lt('created_at', dayStart(addDays(to, 1)));
       if (req.user.role !== 'owner') query = query.eq('cashier_id', req.user.id);
       const sales = unwrap(await query.order('created_at').order('id').range(offset, offset + pageSize - 1));
@@ -283,7 +351,7 @@ export function salesRoutes({ db, mw, config, logger }) {
 
       const saleIds = sales.map((sale) => sale.id);
       const saleItems = saleIds.length
-        ? unwrap(await db.from('sale_items').select('sale_id, product_id, qty, units_per_sale').in('sale_id', saleIds))
+        ? unwrap(await db.from('sale_items').select('sale_id, product_id, product_name, qty, units_per_sale, line_total_centavos').in('sale_id', saleIds))
         : [];
       const trackedProductIds = [...new Set(saleItems.map((item) => item.product_id).filter(Boolean))];
       // Cost data is private to owners. Cashiers may see their own sales summary,
@@ -310,6 +378,10 @@ export function salesRoutes({ db, mw, config, logger }) {
       for (const sale of sales) {
         const bucket = periodStart(manilaDate(sale.created_at), period);
         const qtySold = itemQtyBySale.get(sale.id) ?? 0;
+        const method = sale.payment_method ?? 'cash';
+        const reconciliationField = method === 'cash' ? 'cash_sales_centavos'
+          : method === 'ewallet' ? 'ewallet_sales_centavos' : 'utang_charged_centavos';
+        reconciliation[reconciliationField] += Number(sale.total_centavos ?? 0);
         const costComplete = owner && saleCostCompleteBySale.get(sale.id) === true && qtySold > 0;
         const estimatedGrossProfit = costComplete
           ? Number(sale.total_centavos) - (saleCostBySale.get(sale.id) ?? 0)
@@ -332,7 +404,28 @@ export function salesRoutes({ db, mw, config, logger }) {
         }
         totals.set(bucket, total);
       }
+      for (const item of saleItems) {
+        const key = item.product_id ?? item.product_name;
+        const product = productTotals.get(key) ?? {
+          product_id: item.product_id,
+          product_name: item.product_name,
+          qty_sold: 0,
+          total_centavos: 0,
+        };
+        product.qty_sold += Number(item.qty ?? 0) * Number(item.units_per_sale ?? 1);
+        product.total_centavos += Number(item.line_total_centavos ?? 0);
+        productTotals.set(key, product);
+      }
       if (sales.length < pageSize) break;
+    }
+
+    let paymentsQuery = db.from('credit_ledger').select('payment_method, amount_centavos')
+      .eq('entry_type', 'payment')
+      .gte('created_at', dayStart(from)).lt('created_at', dayStart(addDays(to, 1)));
+    if (!owner) paymentsQuery = paymentsQuery.eq('created_by', req.user.id);
+    for (const payment of unwrap(await paymentsQuery)) {
+      const field = payment.payment_method === 'cash' ? 'hulog_cash_centavos' : 'hulog_ewallet_centavos';
+      reconciliation[field] += Number(payment.amount_centavos ?? 0);
     }
 
     if (owner) {
@@ -341,6 +434,7 @@ export function salesRoutes({ db, mw, config, logger }) {
         .eq('owner_id', req.user.id)
         .gte('expense_date', from).lte('expense_date', to));
       for (const expense of expenses) {
+        reconciliation.business_expenses_centavos += Number(expense.amount_centavos ?? 0);
         const bucket = periodStart(expense.expense_date, period);
         const total = totals.get(bucket) ?? {
           txn_count: 0, total_centavos: 0, qty_sold: 0,
@@ -351,6 +445,9 @@ export function salesRoutes({ db, mw, config, logger }) {
         totals.set(bucket, total);
       }
     }
+    const topProducts = [...productTotals.values()]
+      .sort((a, b) => b.qty_sold - a.qty_sold || b.total_centavos - a.total_centavos || a.product_name.localeCompare(b.product_name))
+      .slice(0, 10);
 
     const data = [...totals].sort(([a], [b]) => a.localeCompare(b))
       .map(([period_start, total]) => {
@@ -382,6 +479,7 @@ export function salesRoutes({ db, mw, config, logger }) {
         products.push(...page);
         if (page.length < inventoryPageSize) break;
       }
+      const lowStock = unwrap(await db.from('low_stock_products').select('*').order('stock_qty').order('name').limit(100));
 
       const endBoundary = dayStart(addDays(to, 1));
       const endBoundaryMs = Date.parse(endBoundary);
@@ -422,8 +520,20 @@ export function salesRoutes({ db, mw, config, logger }) {
         current_units: inventoryProducts.reduce((sum, product) => sum + product.current_qty, 0),
         products: inventoryProducts,
       };
+      res.json({
+        data,
+        inventory,
+        reconciliation,
+        top_products: topProducts,
+        low_stock: lowStock.map((product) => ({
+          name: product.name,
+          stock_qty: Number(product.stock_qty ?? 0),
+          low_stock_threshold: Number(product.low_stock_threshold ?? 0),
+        })),
+      });
+      return;
     }
-    res.json({ data, inventory });
+    res.json({ data, inventory, reconciliation, top_products: topProducts, low_stock: [] });
   });
 
   return r;
