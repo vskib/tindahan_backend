@@ -52,6 +52,7 @@ export function salesRoutes({ db, mw, config, logger }) {
   r.get('/customers', requireAuth, async (req, res) => {
     const customers = unwrap(await db.from('customers')
       .select('id, name, nickname_address, credit_limit_centavos, created_at')
+      .eq('is_active', true)
       .order('name').order('id'));
     const balances = unwrap(await db.rpc('customer_credit_balances'));
     const balanceByCustomer = new Map(balances.map((row) => [row.customer_id, Number(row.outstanding_centavos)]));
@@ -67,6 +68,13 @@ export function salesRoutes({ db, mw, config, logger }) {
       credit_limit_centavos: b.credit_limit_centavos,
     }).select('id, name, nickname_address, credit_limit_centavos, created_at'));
     res.status(201).json({ data: { ...rows[0], outstanding_centavos: 0 } });
+  });
+
+  r.delete('/customers/:id', requireAuth, validate({ params: idParam }), async (req, res) => {
+    const data = unwrap(await db.rpc('archive_paid_customer', {
+      p_customer_id: req.valid.params.id,
+    }));
+    res.json({ data });
   });
 
   r.patch('/customers/:id', requireAuth,

@@ -83,7 +83,7 @@ export function makeApp(infra, { rateLimits, wrapDb, authOverrides, env = {} } =
   const as = (userId) => {
     const h = (r) => r.set('Authorization', `Bearer test-${userId}`);
     return { get: (p) => h(request.get(p)), post: (p) => h(request.post(p)), put: (p) => h(request.put(p)),
-      patch: (p) => h(request.patch(p)) };
+      patch: (p) => h(request.patch(p)), delete: (p) => h(request.delete(p)) };
   };
   return { app, request, as, calls, logs, config };
 }
