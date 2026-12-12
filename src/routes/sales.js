@@ -226,12 +226,9 @@ export function salesRoutes({ db, mw, config, logger }) {
       updated_by: req.user.id,
       updated_at: new Date().toISOString(),
     };
-    if (update.opening_cash_centavos !== undefined) {
-      values.opening_cash_centavos = update.opening_cash_centavos;
-      values.counted_cash_centavos = update.counted_cash_centavos ?? null;
-    } else if (update.counted_cash_centavos !== undefined) {
-      values.counted_cash_centavos = update.counted_cash_centavos;
-    }
+    // Only write the fields that were sent, so saving the opening cash keeps an existing count.
+    if (update.opening_cash_centavos !== undefined) values.opening_cash_centavos = update.opening_cash_centavos;
+    if (update.counted_cash_centavos !== undefined) values.counted_cash_centavos = update.counted_cash_centavos;
     const rows = unwrap(await db.from('cash_drawers').upsert(values, { onConflict: 'business_date' })
       .select('business_date, opening_cash_centavos, counted_cash_centavos, updated_by, updated_at'));
     res.json({ data: rows[0] });

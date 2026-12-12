@@ -249,7 +249,8 @@ describe('sales history, receipts and daily totals', () => {
     const count = await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ counted_cash_centavos: current.expected_cash_centavos + 100 });
     assert.equal(count.body.data.counted_cash_centavos, current.expected_cash_centavos + 100);
     const changedOpening = await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ opening_cash_centavos: 60000 });
-    assert.equal(changedOpening.body.data.counted_cash_centavos, null);
+    assert.equal(changedOpening.body.data.opening_cash_centavos, 60000);
+    assert.equal(changedOpening.body.data.counted_cash_centavos, current.expected_cash_centavos + 100);
     assert.equal((await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ opening_cash_centavos: -1 })).status, 400);
   });
 
