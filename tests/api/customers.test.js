@@ -38,7 +38,7 @@ describe('customer Utang accounts', () => {
     assert.equal(unpaidRemoval.body.error.code, 'CUSTOMER_HAS_BALANCE');
 
     const payment = await a.as(cashier).post(`/api/customers/${customer.id}/payments`).send({
-      sale_id: sale.body.data.id,
+      sale_id: sale.body.data.sale_id,
       amount_centavos: 100,
       payment_method: 'cash',
       idempotency_key: uuid(),

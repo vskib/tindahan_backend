@@ -1,11 +1,20 @@
 import { Router } from 'express';
 import { AppError, unwrap } from '../errors.js';
+import { fetchAll, fetchByIds } from '../bulk.js';
+import { addDays, dayStart, manilaToday } from '../cashDays.js';
 import { SALE_COST } from '../saleCost.js';
 import { checkPin, hashPin } from '../pins.js';
-import { validate, idParam, userCreate, userUpdate, pinBody, pinSwitchBody } from '../validation.js';
+import { validate, idParam, userCreate, userUpdate, pinBody, pinSwitchBody, backupParam, backupQuery } from '../validation.js';
 
-const manilaToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
-const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
+const BACKUP_ROWS = 1000;
+export const BACKUP_TABLES = {   // name: [unique column used to continue, columns]
+  products: ['id', '*'], product_costs: ['product_id', '*'], product_categories: ['id', '*'],
+  sales: ['id', '*'], sale_items: ['id', '*'], sale_item_costs: ['sale_item_id', '*'], sale_voids: ['sale_id', '*'],
+  customers: ['id', '*'], credit_ledger: ['id', '*'], inventory_movements: ['id', '*'],
+  business_expenses: ['id', '*'], cash_drawers: ['business_date', '*'], cash_movements: ['id', '*'],
+  profiles: ['id', 'id, full_name, role, is_active, created_at'],
+};
 
 export function adminRoutes({ db, auth, mw, config, logger }) {
   const r = Router();
@@ -18,35 +27,28 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
 
   r.get('/dashboard', requireAuth, requireOwner, async (req, res) => {
     const today = manilaToday();
-    const [daily, activeProducts, low, outOfStock, recent, todaySales, todayHulog, todayVoids] = await Promise.all([
+    const [daily, activeProducts, low, outOfStock, recent, allToday, todayHulog, todayVoids] = await Promise.all([
       db.rpc('daily_sales_summary', { p_actor: req.user.id, p_from: today, p_to: today }),
       db.from('products').select('id', { count: 'exact', head: true }).eq('is_active', true),
       db.from('low_stock_products').select('*', { count: 'exact' }).order('stock_qty').order('name').limit(10),
       db.from('products').select('id', { count: 'exact', head: true }).eq('is_active', true).eq('stock_qty', 0),
       db.from('sales').select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name), void:sale_voids(voided_at)')
         .order('created_at', { ascending: false }).limit(10),
-      db.from('sales').select('id, total_centavos, payment_method, void:sale_voids(voided_at)')
-        .gte('created_at', `${today}T00:00:00+08:00`)
-        .lt('created_at', `${addDays(today, 1)}T00:00:00+08:00`),
+      fetchAll(() => db.from('sales').select('id, total_centavos, payment_method, void:sale_voids(voided_at)')
+        .gte('created_at', dayStart(today)).lt('created_at', dayStart(addDays(today, 1))).order('id')),
       db.from('credit_ledger').select('entry_type, payment_method, amount_centavos')
-        .eq('entry_type', 'payment')
-        .gte('created_at', `${today}T00:00:00+08:00`)
-        .lt('created_at', `${addDays(today, 1)}T00:00:00+08:00`),
+        .eq('entry_type', 'payment').gte('created_at', dayStart(today)).lt('created_at', dayStart(addDays(today, 1))),
       db.from('sale_voids').select('refund_method, refund_centavos')
-        .gte('voided_at', `${today}T00:00:00+08:00`)
-        .lt('voided_at', `${addDays(today, 1)}T00:00:00+08:00`),
+        .gte('voided_at', dayStart(today)).lt('voided_at', dayStart(addDays(today, 1))),
     ]);
     const todayRow = unwrap(daily)[0];
     unwrap({ error: activeProducts.error }); unwrap({ error: low.error });
     unwrap({ error: outOfStock.error }); unwrap({ error: recent.error });
-    unwrap({ error: todaySales.error });
     unwrap({ error: todayHulog.error });
-    const allToday = todaySales.data ?? [];
     const todayRows = allToday.filter((sale) => !sale.void);
     const saleIds = todayRows.map((sale) => sale.id);
-    const saleItems = saleIds.length
-      ? unwrap(await db.from('sale_items').select(`sale_id, qty, units_per_sale, line_total_centavos, ${SALE_COST}`).in('sale_id', saleIds))
-      : [];
+    const saleItems = await fetchByIds(saleIds, (ids) => db.from('sale_items')
+      .select(`sale_id, qty, units_per_sale, line_total_centavos, ${SALE_COST}`).in('sale_id', ids).order('id'));
     let profit = 0;         // items whose cost is known
     let costedSales = 0;    // the sales amount that profit covers
     for (const item of saleItems) {
@@ -123,6 +125,15 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
     const email = await auth.getEmail(target.id);
     if (!email) throw new AppError(404, 'NOT_FOUND', 'Account not found.');
     res.json({ data: { token_hash: await auth.createLoginToken(email) } });
+  });
+
+  // ---- Backup: one table at a time, in parts. PINs, emails and passwords are never included. ----
+  r.get('/backup/:table', requireAuth, requireOwner, validate({ params: backupParam, query: backupQuery }), async (req, res) => {
+    const [key, columns] = BACKUP_TABLES[req.valid.params.table];
+    let query = db.from(req.valid.params.table).select(columns).order(key).limit(BACKUP_ROWS);
+    if (req.valid.query.after) query = query.gt(key, req.valid.query.after);   // sales made meanwhile cannot shift the parts
+    const data = unwrap(await query);
+    res.json({ data, next: data.length === BACKUP_ROWS ? data.at(-1)[key] : null });
   });
 
   // ---- Account management (owner only) ----

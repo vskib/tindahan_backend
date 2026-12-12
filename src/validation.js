@@ -70,6 +70,12 @@ export const cashDrawerUpdate = z.strictObject({
   opening_cash_centavos: int(0, 100_000_000_000).optional(),
   counted_cash_centavos: int(0, 100_000_000_000).nullable().optional(),
 }).refine((value) => Object.keys(value).length > 0, 'Nothing to update');
+export const cashMovementCreate = z.strictObject({
+  id,
+  kind: z.enum(['owner_take', 'supplier', 'added']),
+  amount_centavos: centavos,
+  note: z.string().trim().max(160).default(''),
+});
 export const periodSalesQuery = z.object({ from: ymd, to: ymd, period: z.enum(['day', 'week', 'month']) });
 
 export const productCreate = z.strictObject({
@@ -168,7 +174,7 @@ export const customerUpdate = z.strictObject({
   credit_limit_centavos: int(0, 100_000_000).nullable().optional(),
 }).refine((value) => Object.keys(value).length > 0, 'Nothing to update');
 export const creditPayment = z.strictObject({
-  sale_id: id,
+  sale_id: id.optional(),   // left out: pays everything the customer owes, oldest sale first
   amount_centavos: int(1, 100_000_000),
   payment_method: z.enum(['cash', 'ewallet']).default('cash'),
   idempotency_key: id,
@@ -185,5 +191,10 @@ export const userUpdate = z.strictObject({
   email: z.email().max(254).optional(),
   password: z.string().min(10, 'At least 10 characters').max(72).optional(),
 }).refine((v) => Object.keys(v).length > 0, 'Nothing to update');
+export const backupParam = z.object({ table: z.enum([
+  'products', 'product_costs', 'product_categories', 'sales', 'sale_items', 'sale_item_costs', 'sale_voids', 'customers',
+  'credit_ledger', 'inventory_movements', 'business_expenses', 'cash_drawers', 'cash_movements', 'profiles',
+]) });
+export const backupQuery = z.object({ after: z.union([id, ymd]).optional() });
 export const pinBody = z.strictObject({ pin });
 export const pinSwitchBody = z.strictObject({ profile_id: id, pin });

@@ -1,19 +1,16 @@
 import { Router } from 'express';
 import { AppError, fromDbError, unwrap } from '../errors.js';
+import { fetchAll, fetchByIds } from '../bulk.js';
+import { addDays, dayStart, loadCashDay, loadCashDays, manilaDate, manilaToday } from '../cashDays.js';
 import { paged } from '../paging.js';
 import { checkPin } from '../pins.js';
 import { SALE_COST } from '../saleCost.js';
 import {
   validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate,
-  customerCreate, customerUpdate, creditPayment, cashDrawerQuery, cashDrawerUpdate, offlineSaleBody, voidBody,
+  customerCreate, customerUpdate, creditPayment, cashDrawerQuery, cashDrawerUpdate, cashMovementCreate, offlineSaleBody, voidBody,
 } from '../validation.js';
 
 const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, payment_method, customer_id, sold_offline, cashier:profiles(full_name), customer:customers(name), void:sale_voids(reason, refund_method, refund_centavos, restocked, voided_at)';
-const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
-// Business days are Philippine local days (UTC+8, no DST).
-const dayStart = (ymd) => `${ymd}T00:00:00+08:00`;
-const manilaDate = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date(iso));
-const manilaToday = () => manilaDate(new Date().toISOString());
 const periodStart = (ymd, period) => {
   if (period === 'day') return ymd;
   if (period === 'month') return `${ymd.slice(0, 7)}-01`;
@@ -63,11 +60,11 @@ export function salesRoutes({ db, mw, config, logger }) {
   });
 
   r.get('/customers', requireAuth, async (req, res) => {
-    const customers = unwrap(await db.from('customers')
+    const customers = await fetchAll(() => db.from('customers')
       .select('id, name, nickname_address, credit_limit_centavos, created_at')
       .eq('is_active', true)
       .order('name').order('id'));
-    const balances = unwrap(await db.rpc('customer_credit_balances'));
+    const balances = await fetchAll(() => db.rpc('customer_credit_balances').order('customer_id'));
     const balanceByCustomer = new Map(balances.map((row) => [row.customer_id, Number(row.outstanding_centavos)]));
     res.json({ data: customers.map((customer) => ({
       ...customer, outstanding_centavos: balanceByCustomer.get(customer.id) ?? 0,
@@ -90,7 +87,8 @@ export function salesRoutes({ db, mw, config, logger }) {
     res.json({ data });
   });
 
-  r.patch('/customers/:id', requireAuth,
+  // Owner only: a cashier must not be able to raise the limit the owner set.
+  r.patch('/customers/:id', requireAuth, requireOwner,
     validate({ params: idParam, body: customerUpdate }), async (req, res) => {
       const { data, error } = await db.from('customers').update(req.valid.body)
         .eq('id', req.valid.params.id)
@@ -106,17 +104,14 @@ export function salesRoutes({ db, mw, config, logger }) {
       .select('id, name, nickname_address, credit_limit_centavos, created_at')
       .eq('id', req.valid.params.id).maybeSingle());
     if (!customer) throw new AppError(404, 'NOT_FOUND', 'Customer not found.');
-    const sales = unwrap(await db.from('sales')
+    const sales = await fetchAll(() => db.from('sales')
       .select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name), void:sale_voids(voided_at), items:sale_items(product_id, product_name, qty, unit_price_centavos, line_total_centavos, sale_unit, units_per_sale)')
       .is('void', null)
       .eq('customer_id', customer.id).eq('payment_method', 'utang')
-      .order('created_at', { ascending: false }));
-    const ledger = sales.length
-      ? unwrap(await db.from('credit_ledger')
-        .select('id, sale_id, entry_type, payment_method, amount_centavos, created_at, cashier:profiles(full_name)')
-        .in('sale_id', sales.map((sale) => sale.id))
-        .order('created_at', { ascending: false }))
-      : [];
+      .order('created_at', { ascending: false }).order('id'));
+    const ledger = await fetchByIds(sales.map((sale) => sale.id), (ids) => db.from('credit_ledger')
+      .select('id, sale_id, entry_type, payment_method, amount_centavos, created_at, cashier:profiles(full_name)')
+      .in('sale_id', ids).order('created_at', { ascending: false }).order('id'));
     const entriesBySale = new Map();
     for (const entry of ledger) {
       const entries = entriesBySale.get(entry.sale_id) ?? [];
@@ -144,6 +139,13 @@ export function salesRoutes({ db, mw, config, logger }) {
   r.post('/customers/:id/payments', requireAuth, mw.limiters.checkout,
     validate({ params: idParam, body: creditPayment }), async (req, res) => {
       const b = req.valid.body;
+      if (!b.sale_id) {   // for everything they owe: the oldest sales are paid first
+        const data = unwrap(await db.rpc('record_customer_payment', {
+          p_cashier_id: req.user.id, p_customer_id: req.valid.params.id, p_amount_centavos: b.amount_centavos,
+          p_payment_method: b.payment_method, p_idempotency_key: b.idempotency_key,
+        }));
+        return res.status(data.replayed ? 200 : 201).json({ data });
+      }
       const { data, error } = await db.rpc('record_credit_payment', {
         p_cashier_id: req.user.id, p_customer_id: req.valid.params.id,
         p_sale_id: b.sale_id, p_amount_centavos: b.amount_centavos,
@@ -193,55 +195,18 @@ export function salesRoutes({ db, mw, config, logger }) {
     res.status(204).send();
   });
 
+  // ---- Cash drawer ----
   r.get('/cash-drawer', requireAuth, validate({ query: cashDrawerQuery }), async (req, res) => {
-    const { date } = req.valid.query;
-    const [drawer, sales, payments, expenses, voids] = await Promise.all([
-      db.from('cash_drawers').select('business_date, opening_cash_centavos, counted_cash_centavos, updated_by, updated_at')
-        .eq('business_date', date).maybeSingle(),
-      db.from('sales').select('total_centavos, payment_method, void:sale_voids(voided_at)')
-        .gte('created_at', dayStart(date)).lt('created_at', dayStart(addDays(date, 1))),
-      db.from('credit_ledger').select('payment_method, amount_centavos')
-        .eq('entry_type', 'payment')
-        .gte('created_at', dayStart(date)).lt('created_at', dayStart(addDays(date, 1))),
-      db.from('business_expenses').select('amount_centavos').eq('expense_date', date),
-      db.from('sale_voids').select('refund_method, refund_centavos')
-        .gte('voided_at', dayStart(date)).lt('voided_at', dayStart(addDays(date, 1))),
-    ]);
-    const record = unwrap(drawer);
-    const saleRows = unwrap(sales);
-    const paymentRows = unwrap(payments);
-    const expenseRows = unwrap(expenses);
-    const totals = { cash_sales_centavos: 0, ewallet_sales_centavos: 0, utang_charged_centavos: 0, hulog_cash_centavos: 0, hulog_ewallet_centavos: 0, cash_refunds_centavos: 0 };
-    for (const sale of saleRows) {
-      const method = sale.payment_method ?? 'cash';
-      if (method === 'cash') totals.cash_sales_centavos += Number(sale.total_centavos ?? 0);
-      else if (method === 'ewallet') totals.ewallet_sales_centavos += Number(sale.total_centavos ?? 0);
-      else if (!sale.void) totals.utang_charged_centavos += Number(sale.total_centavos ?? 0);
-    }
-    // A voided sale stays in the day its money came in; the refund leaves the drawer on the day it was given.
-    for (const refund of unwrap(voids)) {
-      if (refund.refund_method === 'cash') totals.cash_refunds_centavos += Number(refund.refund_centavos);
-      else totals.ewallet_sales_centavos -= Number(refund.refund_centavos);
-    }
-    for (const payment of paymentRows) {
-      if (payment.payment_method === 'cash') totals.hulog_cash_centavos += Number(payment.amount_centavos ?? 0);
-      else if (payment.payment_method === 'ewallet') totals.hulog_ewallet_centavos += Number(payment.amount_centavos ?? 0);
-    }
-    const openingCash = Number(record?.opening_cash_centavos ?? 0);
-    const expenseTotal = expenseRows.reduce((sum, expense) => sum + Number(expense.amount_centavos ?? 0), 0);
-    res.json({ data: {
-      date,
-      opening_cash_centavos: openingCash,
-      counted_cash_centavos: record?.counted_cash_centavos == null ? null : Number(record.counted_cash_centavos),
-      ...totals,
-      cash_expenses_centavos: expenseTotal,
-      expected_cash_centavos: openingCash + totals.cash_sales_centavos + totals.hulog_cash_centavos - totals.cash_refunds_centavos - expenseTotal,
-    } });
+    res.json({ data: await loadCashDay(db, req.valid.query.date) });
   });
 
   r.put('/cash-drawer', requireAuth, validate({ query: cashDrawerQuery, body: cashDrawerUpdate }), async (req, res) => {
     const { date } = req.valid.query;
     const update = req.valid.body;
+    // A finished day stays as it was counted, unless the owner corrects it.
+    if (req.user.role !== 'owner' && date !== manilaToday()) {
+      throw new AppError(403, 'FORBIDDEN', 'Only the owner can change the cash of another day.');
+    }
     const values = {
       business_date: date,
       updated_by: req.user.id,
@@ -253,6 +218,28 @@ export function salesRoutes({ db, mw, config, logger }) {
     const rows = unwrap(await db.from('cash_drawers').upsert(values, { onConflict: 'business_date' })
       .select('business_date, opening_cash_centavos, counted_cash_centavos, updated_by, updated_at'));
     res.json({ data: rows[0] });
+  });
+
+  // Cash taken home, paid to a supplier, or added for change. It moves the drawer, never the profit.
+  r.post('/cash-drawer/movements', requireAuth, mw.limiters.checkout, validate({ body: cashMovementCreate }), async (req, res) => {
+    const b = req.valid.body;
+    const { error } = await db.from('cash_movements').insert({
+      id: b.id, business_date: manilaToday(), kind: b.kind, amount_centavos: b.amount_centavos, note: b.note, created_by: req.user.id,
+    });
+    if (error?.code === '23505') {   // sent again after a lost reply: already saved
+      const saved = unwrap(await db.from('cash_movements').select('kind, amount_centavos, created_by').eq('id', b.id).maybeSingle());
+      if (saved?.created_by !== req.user.id || saved.kind !== b.kind || Number(saved.amount_centavos) !== b.amount_centavos) {
+        throw new AppError(409, 'IDEMPOTENCY_KEY_REUSED', 'This was already saved with a different amount. Refresh the page.');
+      }
+      return res.status(200).json({ data: { id: b.id } });
+    }
+    unwrap({ error });
+    res.status(201).json({ data: { id: b.id } });
+  });
+
+  r.delete('/cash-drawer/movements/:id', requireAuth, requireOwner, validate({ params: idParam }), async (req, res) => {
+    unwrap(await db.from('cash_movements').delete().eq('id', req.valid.params.id));
+    res.status(204).send();
   });
 
   // ---- Sales history ----
@@ -313,56 +300,32 @@ export function salesRoutes({ db, mw, config, logger }) {
     const afterTo = addDays(to, 1);
     const productTotals = new Map();
     const categoryTotals = new Map();
-    const salesPageSize = 100;
-    const itemsPageSize = 1000;
+    const sales = await fetchAll(() => db.from('sales').select('id, void:sale_voids(voided_at)').is('void', null)
+      .gte('created_at', dayStart(from)).lt('created_at', dayStart(afterTo)).order('id'));
+    const items = await fetchByIds(sales.map((sale) => sale.id), (ids) => db.from('sale_items')
+      .select('product_id, product_name, qty, units_per_sale, line_total_centavos').in('sale_id', ids).order('id'));
+    const productIds = [...new Set(items.map((item) => item.product_id).filter(Boolean))];
+    const productsById = new Map((await fetchByIds(productIds, (ids) => db.from('products').select('id, name, category')
+      .in('id', ids).order('id'))).map((product) => [product.id, product]));
 
-    for (let salesOffset = 0; ; salesOffset += salesPageSize) {
-      const sales = unwrap(await db.from('sales').select('id, void:sale_voids(voided_at)').is('void', null)
-        .gte('created_at', dayStart(from)).lt('created_at', dayStart(afterTo))
-        .order('created_at').order('id')
-        .range(salesOffset, salesOffset + salesPageSize - 1));
-      if (sales.length === 0) break;
-      const saleIds = sales.map((sale) => sale.id);
+    for (const item of items) {
+      const product = productsById.get(item.product_id);
+      const productKey = item.product_id ?? item.product_name;
+      const productTotal = productTotals.get(productKey) ?? {
+        product_id: item.product_id,
+        product_name: product?.name ?? item.product_name,
+        qty_sold: 0,
+        total_centavos: 0,
+      };
+      productTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
+      productTotal.total_centavos += Number(item.line_total_centavos);
+      productTotals.set(productKey, productTotal);
 
-      for (let itemOffset = 0; ; itemOffset += itemsPageSize) {
-        const items = unwrap(await db.from('sale_items')
-          .select('product_id, product_name, qty, units_per_sale, line_total_centavos')
-          .in('sale_id', saleIds).order('sale_id').order('product_id')
-          .range(itemOffset, itemOffset + itemsPageSize - 1));
-        if (items.length === 0) break;
-
-        const productIds = [...new Set(items.map((item) => item.product_id).filter(Boolean))];
-        const productsById = new Map();
-        for (let productOffset = 0; productOffset < productIds.length; productOffset += 100) {
-          const products = unwrap(await db.from('products').select('id, name, category')
-            .in('id', productIds.slice(productOffset, productOffset + 100)));
-          for (const product of products) productsById.set(product.id, product);
-        }
-
-        for (const item of items) {
-          const product = productsById.get(item.product_id);
-          const productKey = item.product_id ?? item.product_name;
-          const productTotal = productTotals.get(productKey) ?? {
-            product_id: item.product_id,
-            product_name: product?.name ?? item.product_name,
-            qty_sold: 0,
-            total_centavos: 0,
-          };
-          productTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
-          productTotal.total_centavos += Number(item.line_total_centavos);
-          productTotals.set(productKey, productTotal);
-
-          const category = product?.category?.trim() || 'Uncategorized';
-          const categoryTotal = categoryTotals.get(category) ?? { category, qty_sold: 0, total_centavos: 0 };
-          categoryTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
-          categoryTotal.total_centavos += Number(item.line_total_centavos);
-          categoryTotals.set(category, categoryTotal);
-        }
-
-        if (items.length < itemsPageSize) break;
-      }
-
-      if (sales.length < salesPageSize) break;
+      const category = product?.category?.trim() || 'Uncategorized';
+      const categoryTotal = categoryTotals.get(category) ?? { category, qty_sold: 0, total_centavos: 0 };
+      categoryTotal.qty_sold += Number(item.qty) * Number(item.units_per_sale ?? 1);
+      categoryTotal.total_centavos += Number(item.line_total_centavos);
+      categoryTotals.set(category, categoryTotal);
     }
 
     const products = [...productTotals.values()]
@@ -405,13 +368,11 @@ export function salesRoutes({ db, mw, config, logger }) {
       const sales = allSales.filter((sale) => !sale.void);
 
       const saleIds = sales.map((sale) => sale.id);
-      const saleItems = saleIds.length
-        // Cost data is private to owners. Cashiers may see their own sales summary,
-        // but their response must never include cost-derived margin information.
-        ? unwrap(await db.from('sale_items')
-          .select(`sale_id, product_id, product_name, qty, units_per_sale, line_total_centavos${owner ? `, ${SALE_COST}` : ''}`)
-          .in('sale_id', saleIds))
-        : [];
+      // Cost data is private to owners. Cashiers may see their own sales summary,
+      // but their response must never include cost-derived margin information.
+      const saleItems = await fetchByIds(saleIds, (ids) => db.from('sale_items')
+        .select(`sale_id, product_id, product_name, qty, units_per_sale, line_total_centavos${owner ? `, ${SALE_COST}` : ''}`)
+        .in('sale_id', ids).order('id'));
       const itemQtyBySale = new Map();
       const profitBySale = new Map();     // owner only: profit of the items whose cost is known
       const uncostedBySale = new Map();   // owner only: sales amount of the items whose cost is not known
@@ -463,27 +424,31 @@ export function salesRoutes({ db, mw, config, logger }) {
       }
       if (allSales.length < pageSize) break;
     }
-    let refundsQuery = db.from('sale_voids').select('refund_method, refund_centavos, sale:sales!inner(cashier_id)')
-      .gte('voided_at', dayStart(from)).lt('voided_at', dayStart(addDays(to, 1)));
-    if (!owner) refundsQuery = refundsQuery.eq('sale.cashier_id', req.user.id);
-    for (const refund of unwrap(await refundsQuery)) {
+    const refunds = await fetchAll(() => {
+      const query = db.from('sale_voids').select('refund_method, refund_centavos, sale:sales!inner(cashier_id)')
+        .gte('voided_at', dayStart(from)).lt('voided_at', dayStart(addDays(to, 1))).order('sale_id');
+      return owner ? query : query.eq('sale.cashier_id', req.user.id);
+    });
+    for (const refund of refunds) {
       reconciliation[refund.refund_method === 'cash' ? 'cash_sales_centavos' : 'ewallet_sales_centavos'] -= Number(refund.refund_centavos);
     }
 
-    let paymentsQuery = db.from('credit_ledger').select('payment_method, amount_centavos')
-      .eq('entry_type', 'payment')
-      .gte('created_at', dayStart(from)).lt('created_at', dayStart(addDays(to, 1)));
-    if (!owner) paymentsQuery = paymentsQuery.eq('created_by', req.user.id);
-    for (const payment of unwrap(await paymentsQuery)) {
+    const payments = await fetchAll(() => {
+      const query = db.from('credit_ledger').select('payment_method, amount_centavos')
+        .eq('entry_type', 'payment')
+        .gte('created_at', dayStart(from)).lt('created_at', dayStart(addDays(to, 1))).order('id');
+      return owner ? query : query.eq('created_by', req.user.id);
+    });
+    for (const payment of payments) {
       const field = payment.payment_method === 'cash' ? 'hulog_cash_centavos' : 'hulog_ewallet_centavos';
       reconciliation[field] += Number(payment.amount_centavos ?? 0);
     }
 
     if (owner) {
-      const expenses = unwrap(await db.from('business_expenses')
+      const expenses = await fetchAll(() => db.from('business_expenses')
         .select('expense_date, amount_centavos')
         .eq('owner_id', req.user.id)
-        .gte('expense_date', from).lte('expense_date', to));
+        .gte('expense_date', from).lte('expense_date', to).order('id'));
       for (const expense of expenses) {
         reconciliation.business_expenses_centavos += Number(expense.amount_centavos ?? 0);
         const bucket = periodStart(expense.expense_date, period);
@@ -576,6 +541,7 @@ export function salesRoutes({ db, mw, config, logger }) {
         data,
         inventory,
         reconciliation,
+        cash_days: await loadCashDays(db, from, to),
         top_products: topProducts,
         low_stock: lowStock.map((product) => ({
           name: product.name,

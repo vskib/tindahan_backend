@@ -113,7 +113,7 @@ describe('Row Level Security and table privileges', () => {
     await expectPgCode(svc.query('update public.sales set total_centavos = 1'), '42501');
     await expectPgCode(svc.query('delete from public.sale_items'), '42501');
     await expectPgCode(svc.query('update public.inventory_movements set delta = 5'), '42501');
-    await expectPgCode(svc.query('update public.products set stock_qty = 999 where id = $1', [p]), '42501');
+    await expectCode(svc.query('update public.products set stock_qty = 999 where id = $1', [p]), 'STOCK_CHANGE_NOT_ALLOWED');   // refused by a trigger
     await expectPgCode(svc.query('delete from public.products where id = $1', [p]), '42501');
     await expectPgCode(svc.query('insert into public.sales (txn_no,cashier_id,total_centavos,cash_received_centavos,change_centavos) values ($1,$2,1,1,0)', ['X', cashier]), '42501');
   });

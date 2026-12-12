@@ -162,7 +162,7 @@ describe('ambiguous network failures never create a false success or a double sa
   const flaky = (mode) => (db) => ({
     from: (t) => db.from(t),
     rpc: async (name, args) => {
-      if (name !== 'checkout_sale') return db.rpc(name, args);
+      if (name !== 'checkout_sale_tindahan') return db.rpc(name, args);
       if (mode === 'lost-response') await db.rpc(name, args);                    // the DB commits...
       if (mode === 'db-error') return { data: null, error: { code: '23514', message: 'boom' } };
       return { data: null, error: { code: '', message: 'TypeError: fetch failed' } };  // ...but the answer is lost
@@ -243,7 +243,7 @@ describe('sales history, receipts and daily totals', () => {
 
     const current = (await a.as(c1).get(`/api/cash-drawer?date=${today}`)).body.data;
     assert.equal(current.expected_cash_centavos,
-      current.opening_cash_centavos + current.cash_sales_centavos + current.hulog_cash_centavos - current.cash_expenses_centavos);
+      current.opening_cash_centavos + current.cash_sales_centavos + current.hulog_cash_centavos - current.cash_refunds_centavos - current.cash_expenses_centavos);
     assert.equal(current.opening_cash_centavos, 50000);
 
     const count = await a.as(c1).put(`/api/cash-drawer?date=${today}`).send({ counted_cash_centavos: current.expected_cash_centavos + 100 });
@@ -305,7 +305,7 @@ describe('sales history, receipts and daily totals', () => {
   });
 
   it('product sales reports count bundle contents as physical units', async () => {
-    const name = `${tag} Bundle Candy`;
+    const name = `Bundle Candy ${uuid().slice(0, 6)}`;
     const p = await mkProduct(svc, owner, { name, price: 500, stock: 10 });
     await infra.sup.query(`update public.products
       set category = 'Snacks', sale_mode = 'bundle', pack_size = 3, pack_price_centavos = 500
@@ -323,21 +323,21 @@ describe('sales history, receipts and daily totals', () => {
   it('owner product-sales analytics rank products by quantity and aggregate category revenue', async () => {
     const snackName = `Chart Snacks ${uuid().slice(0, 5)}`;
     const drinkName = `Chart Drinks ${uuid().slice(0, 5)}`;
-    const snacks = await mkProduct(svc, owner, { name: snackName, price: 1000, stock: 10 });
-    const drinks = await mkProduct(svc, owner, { name: drinkName, price: 2000, stock: 10 });
-    await svc.query('update public.products set category = $2 where id = $1', [snacks, 'Snacks']);
-    await svc.query('update public.products set category = $2 where id = $1', [drinks, 'Drinks']);
-    const sale = await sell(c1, [line(snacks, 2), line(drinks)], 5000);
+    const snacks = await mkProduct(svc, owner, { name: snackName, price: 10, stock: 900 });
+    const drinks = await mkProduct(svc, owner, { name: drinkName, price: 20, stock: 900 });
+    await svc.query('update public.products set category = $2 where id = $1', [snacks, snackName]);   // other tests sell too, so use categories of its own
+    await svc.query('update public.products set category = $2 where id = $1', [drinks, drinkName]);
+    const sale = await sell(c1, [line(snacks, 800), line(drinks, 700)], 50_000);
     assert.equal(sale.status, 201);
 
     const report = await a.as(owner).get('/api/reports/product-sales');
     assert.equal(report.status, 200);
     const snackRow = report.body.data.products.find((product) => product.product_id === snacks);
     assert.deepEqual([snackRow.product_name, snackRow.qty_sold, snackRow.total_centavos],
-      [snackName, 2, 2000]);
+      [snackName, 800, 8000]);
     const categoryTotals = Object.fromEntries(report.body.data.categories.map((row) => [row.category, row.total_centavos]));
-    assert.equal(Number(categoryTotals.Snacks), 2000);
-    assert.equal(Number(categoryTotals.Drinks), 2000);
+    assert.equal(Number(categoryTotals[snackName]), 8000);
+    assert.equal(Number(categoryTotals[drinkName]), 14_000);
     assert.equal((await a.as(c1).get('/api/reports/product-sales')).status, 403);
   });
 
