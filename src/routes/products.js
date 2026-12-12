@@ -5,7 +5,9 @@ import {
   validate, idParam, productListQuery, barcodeLookupQuery, movementsQuery, productCreate, productUpdate, stockAdjustment, categoryCreate,
 } from '../validation.js';
 
-const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, sale_mode, pack_size, pack_price_centavos, stock_qty, low_stock_threshold, is_active, created_at, updated_at';
+const manilaToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
+const EXPIRY_WARNING_DAYS = 30;
+const PRODUCT_COLS = 'id, name, barcode, category, image_path, price_centavos, sale_mode, pack_size, pack_price_centavos, stock_qty, low_stock_threshold, expiry_date, is_active, created_at, updated_at';
 
 /** Keep only characters that are safe inside a PostgREST filter value (no commas, parens, quotes, wildcards). */
 export const cleanSearch = (s) => s.replace(/[^\p{L}\p{N} .\-'&/#]/gu, '').trim();
@@ -89,6 +91,7 @@ export function productRoutes({ db, mw }) {
     unwrap(await db.from('products').update({
       category: b.category,
       image_path: b.image_path ?? null,
+      expiry_date: b.expiry_date ?? null,
       sale_mode: b.sale_mode,
       pack_size: b.pack_size ?? null,
       pack_price_centavos: b.pack_price_centavos ?? null,
@@ -106,6 +109,9 @@ export function productRoutes({ db, mw }) {
     }));
     if (Object.hasOwn(b, 'image_path')) {
       unwrap(await db.from('products').update({ image_path: b.image_path }).eq('id', id));
+    }
+    if (Object.hasOwn(b, 'expiry_date')) {
+      unwrap(await db.from('products').update({ expiry_date: b.expiry_date }).eq('id', id));
     }
     if (Object.hasOwn(b, 'category')) {
       unwrap(await db.from('products').update({ category: b.category }).eq('id', id));
@@ -134,6 +140,9 @@ export function productRoutes({ db, mw }) {
       const b = req.valid.body;
       const out = unwrap(await db.rpc('adjust_stock', {
         p_actor: req.user.id, p_product_id: req.valid.params.id, p_delta: b.delta, p_reason: b.reason, p_note: b.note ?? null }));
+      if (Object.hasOwn(b, 'expiry_date')) {
+        unwrap(await db.from('products').update({ expiry_date: b.expiry_date }).eq('id', req.valid.params.id));
+      }
       res.status(201).json({ data: out });
     });
 
@@ -148,6 +157,15 @@ export function productRoutes({ db, mw }) {
     };
     const { data, total } = await paged(build, page, pageSize);
     res.json({ data, page, pageSize, total });
+  });
+
+  r.get('/inventory/expiring', requireAuth, requireOwner, async (req, res) => {
+    const today = manilaToday();
+    const until = new Date(Date.parse(`${today}T00:00:00Z`) + EXPIRY_WARNING_DAYS * 86_400_000).toISOString().slice(0, 10);
+    const rows = unwrap(await db.from('products').select('id, name, stock_qty, expiry_date')
+      .eq('is_active', true).gt('stock_qty', 0).lte('expiry_date', until)
+      .order('expiry_date').order('name').limit(200));
+    res.json({ data: rows.map((p) => ({ ...p, expired: p.expiry_date < today })) });
   });
 
   r.get('/inventory/low-stock', requireAuth, requireOwner, async (req, res) => {

@@ -11,6 +11,10 @@ export function createSupabaseDeps(config) {
     // Asks Supabase Auth to validate the access token (handles signature, expiry and revocation).
     async verifyToken(token) {
       const { data, error } = await admin.auth.getUser(token);
+      // Supabase being unreachable or busy says nothing about the session, so it must not sign the user out.
+      if (error && (!error.status || error.status === 429 || error.status >= 500) && error.name !== 'AuthSessionMissingError') {
+        throw new AppError(503, 'AUTH_UNAVAILABLE', 'Unable to check your sign-in right now. Please try again.');
+      }
       if (error || !data?.user) return null;
       return { id: data.user.id };
     },
@@ -38,6 +42,17 @@ export function createSupabaseDeps(config) {
     async setBanned(id, banned) {
       const { error } = await admin.auth.admin.updateUserById(id, { ban_duration: banned ? '876000h' : 'none' });
       if (error) throw error;
+    },
+    async setPassword(id, password) {
+      const { error } = await admin.auth.admin.updateUserById(id, { password });
+      if (error?.code === 'weak_password') throw new AppError(400, 'WEAK_PASSWORD', 'That password is too weak. Use a longer, less common password.');
+      if (error) throw error;
+    },
+    /** A single-use token the browser exchanges for a normal session of this user. No email is sent. */
+    async createLoginToken(email) {
+      const { data, error } = await admin.auth.admin.generateLink({ type: 'magiclink', email });
+      if (error) throw error;
+      return data.properties.hashed_token;
     },
     async getEmail(id) {
       const { data } = await admin.auth.admin.getUserById(id);

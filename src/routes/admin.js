@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { AppError, unwrap } from '../errors.js';
 import { SALE_COST } from '../saleCost.js';
-import { validate, idParam, userCreate, userUpdate } from '../validation.js';
+import { checkPin, hashPin } from '../pins.js';
+import { validate, idParam, userCreate, userUpdate, pinBody, pinSwitchBody } from '../validation.js';
 
 const manilaToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
 const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
@@ -17,27 +18,31 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
 
   r.get('/dashboard', requireAuth, requireOwner, async (req, res) => {
     const today = manilaToday();
-    const [daily, activeProducts, low, outOfStock, recent, todaySales, todayHulog] = await Promise.all([
+    const [daily, activeProducts, low, outOfStock, recent, todaySales, todayHulog, todayVoids] = await Promise.all([
       db.rpc('daily_sales_summary', { p_actor: req.user.id, p_from: today, p_to: today }),
       db.from('products').select('id', { count: 'exact', head: true }).eq('is_active', true),
       db.from('low_stock_products').select('*', { count: 'exact' }).order('stock_qty').order('name').limit(10),
       db.from('products').select('id', { count: 'exact', head: true }).eq('is_active', true).eq('stock_qty', 0),
-      db.from('sales').select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name)')
+      db.from('sales').select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name), void:sale_voids(voided_at)')
         .order('created_at', { ascending: false }).limit(10),
-      db.from('sales').select('id, total_centavos, payment_method')
+      db.from('sales').select('id, total_centavos, payment_method, void:sale_voids(voided_at)')
         .gte('created_at', `${today}T00:00:00+08:00`)
         .lt('created_at', `${addDays(today, 1)}T00:00:00+08:00`),
       db.from('credit_ledger').select('entry_type, payment_method, amount_centavos')
         .eq('entry_type', 'payment')
         .gte('created_at', `${today}T00:00:00+08:00`)
         .lt('created_at', `${addDays(today, 1)}T00:00:00+08:00`),
+      db.from('sale_voids').select('refund_method, refund_centavos')
+        .gte('voided_at', `${today}T00:00:00+08:00`)
+        .lt('voided_at', `${addDays(today, 1)}T00:00:00+08:00`),
     ]);
     const todayRow = unwrap(daily)[0];
     unwrap({ error: activeProducts.error }); unwrap({ error: low.error });
     unwrap({ error: outOfStock.error }); unwrap({ error: recent.error });
     unwrap({ error: todaySales.error });
     unwrap({ error: todayHulog.error });
-    const todayRows = todaySales.data ?? [];
+    const allToday = todaySales.data ?? [];
+    const todayRows = allToday.filter((sale) => !sale.void);
     const saleIds = todayRows.map((sale) => sale.id);
     const saleItems = saleIds.length
       ? unwrap(await db.from('sale_items').select(`sale_id, qty, units_per_sale, line_total_centavos, ${SALE_COST}`).in('sale_id', saleIds))
@@ -55,13 +60,16 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
     const uncostedSales = todaySalesTotal - costedSales;
     const profitComplete = uncostedSales === 0;
     const paymentTotals = { cash: 0, ewallet: 0, utang: 0 };
-    for (const sale of todayRows) {
+    // Money that came in, less money given back today. Voided Utang was never money, so it is left out.
+    for (const sale of allToday) {
+      if (sale.void && sale.payment_method === 'utang') continue;
       const method = sale.payment_method ?? 'cash';
       paymentTotals[method] = (paymentTotals[method] ?? 0) + Number(sale.total_centavos);
     }
     for (const payment of todayHulog.data ?? []) {
       paymentTotals[payment.payment_method] = (paymentTotals[payment.payment_method] ?? 0) + Number(payment.amount_centavos);
     }
+    for (const refund of unwrap(todayVoids)) paymentTotals[refund.refund_method] -= Number(refund.refund_centavos);
     const activeCount = activeProducts.count ?? 0;
     const lowCount = low.count ?? 0;
     const outOfStockCount = outOfStock.count ?? 0;
@@ -83,6 +91,38 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
       low_stock: low.data,
       recent_sales: recent.data,
     } });
+  });
+
+  // ---- Staff PINs: quick cashier switching on a shared phone, and owner approval of voids ----
+  r.get('/staff/pins', requireAuth, async (req, res) => {
+    const pins = unwrap(await db.from('staff_pins').select('profile_id'));
+    const rows = pins.length ? unwrap(await db.from('profiles').select('id, full_name, role')
+      .in('id', pins.map((p) => p.profile_id)).eq('is_active', true).order('full_name')) : [];
+    res.json({ data: {
+      has_pin: rows.some((p) => p.id === req.user.id),
+      owner_has_pin: rows.some((p) => p.role === 'owner'),
+      cashiers: rows.filter((p) => p.role === 'cashier' && p.id !== req.user.id).map(({ id, full_name }) => ({ id, full_name })),
+    } });
+  });
+
+  r.put('/me/pin', requireAuth, mw.limiters.admin, validate({ body: pinBody }), async (req, res) => {
+    unwrap(await db.from('staff_pins').upsert({
+      profile_id: req.user.id, pin_hash: await hashPin(req.valid.body.pin),
+      failed_attempts: 0, locked_until: null, updated_at: new Date().toISOString(),
+    }));
+    res.status(204).send();
+  });
+
+  // Only from a device where staff are already signed in, and only INTO a cashier account: the owner always uses the password.
+  r.post('/staff/switch', requireAuth, mw.limiters.admin, validate({ body: pinSwitchBody }), async (req, res) => {
+    const { profile_id, pin } = req.valid.body;
+    const target = unwrap(await db.from('profiles').select('id, pin:staff_pins(profile_id)')
+      .eq('id', profile_id).eq('role', 'cashier').eq('is_active', true).maybeSingle());
+    if (!target?.pin) throw new AppError(404, 'NOT_FOUND', 'That cashier has no PIN yet. They can set one in My account.');
+    await checkPin(db, [target.id], pin);
+    const email = await auth.getEmail(target.id);
+    if (!email) throw new AppError(404, 'NOT_FOUND', 'Account not found.');
+    res.json({ data: { token_hash: await auth.createLoginToken(email) } });
   });
 
   // ---- Account management (owner only) ----
@@ -107,9 +147,15 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
   r.patch('/users/:id', requireAuth, requireOwner, mw.limiters.admin,
     validate({ params: idParam, body: userUpdate }), async (req, res) => {
       const { id } = req.valid.params;
-      const { full_name, is_active } = req.valid.body;
+      const { full_name, is_active, password } = req.valid.body;
       if (id === req.user.id && is_active === false) {
         throw new AppError(400, 'CANNOT_DISABLE_SELF', 'You cannot disable your own account.');
+      }
+      if (password !== undefined) {
+        const target = unwrap(await db.from('profiles').select('role').eq('id', id).maybeSingle());
+        if (target?.role !== 'cashier') throw new AppError(400, 'NOT_A_CASHIER', 'Only a cashier’s password can be changed here.');
+        await auth.setPassword(id, password);
+        if (full_name === undefined && is_active === undefined) return res.status(204).send();
       }
       const patch = {};
       if (full_name !== undefined) patch.full_name = full_name;

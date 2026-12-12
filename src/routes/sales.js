@@ -1,13 +1,14 @@
 import { Router } from 'express';
 import { AppError, fromDbError, unwrap } from '../errors.js';
 import { paged } from '../paging.js';
+import { checkPin } from '../pins.js';
 import { SALE_COST } from '../saleCost.js';
 import {
   validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate,
-  customerCreate, customerUpdate, creditPayment, cashDrawerQuery, cashDrawerUpdate,
+  customerCreate, customerUpdate, creditPayment, cashDrawerQuery, cashDrawerUpdate, offlineSaleBody, voidBody,
 } from '../validation.js';
 
-const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, payment_method, customer_id, cashier:profiles(full_name), customer:customers(name)';
+const SALE_COLS = 'id, txn_no, created_at, total_centavos, cash_received_centavos, change_centavos, payment_method, customer_id, sold_offline, cashier:profiles(full_name), customer:customers(name), void:sale_voids(reason, refund_method, refund_centavos, restocked, voided_at)';
 const addDays = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 // Business days are Philippine local days (UTC+8, no DST).
 const dayStart = (ymd) => `${ymd}T00:00:00+08:00`;
@@ -47,6 +48,17 @@ export function salesRoutes({ db, mw, config, logger }) {
         'We could not confirm whether this sale was saved. Do not start it again yet: check the sale status first.',
         { idempotency_key: b.idempotency_key });
     }
+    res.status(data.replayed ? 200 : 201).json({ data: withStore(data) });
+  });
+
+  // A sale made without internet, sent when the connection is back. Safe to send again with the same key.
+  r.post('/checkout/offline', requireAuth, validate({ body: offlineSaleBody }), async (req, res) => {
+    const b = req.valid.body;
+    const data = unwrap(await db.rpc('record_offline_sale', {
+      p_cashier_id: req.user.id, p_idempotency_key: b.idempotency_key, p_items: b.items,
+      p_cash_received_centavos: b.cash_received_centavos, p_payment_method: b.payment_method,
+      p_customer_id: b.customer_id, p_sold_at: b.sold_at,
+    }));
     res.status(data.replayed ? 200 : 201).json({ data: withStore(data) });
   });
 
@@ -95,7 +107,8 @@ export function salesRoutes({ db, mw, config, logger }) {
       .eq('id', req.valid.params.id).maybeSingle());
     if (!customer) throw new AppError(404, 'NOT_FOUND', 'Customer not found.');
     const sales = unwrap(await db.from('sales')
-      .select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name), items:sale_items(product_id, product_name, qty, unit_price_centavos, line_total_centavos, sale_unit, units_per_sale)')
+      .select('id, txn_no, created_at, total_centavos, cashier:profiles(full_name), void:sale_voids(voided_at), items:sale_items(product_id, product_name, qty, unit_price_centavos, line_total_centavos, sale_unit, units_per_sale)')
+      .is('void', null)
       .eq('customer_id', customer.id).eq('payment_method', 'utang')
       .order('created_at', { ascending: false }));
     const ledger = sales.length
@@ -182,26 +195,33 @@ export function salesRoutes({ db, mw, config, logger }) {
 
   r.get('/cash-drawer', requireAuth, validate({ query: cashDrawerQuery }), async (req, res) => {
     const { date } = req.valid.query;
-    const [drawer, sales, payments, expenses] = await Promise.all([
+    const [drawer, sales, payments, expenses, voids] = await Promise.all([
       db.from('cash_drawers').select('business_date, opening_cash_centavos, counted_cash_centavos, updated_by, updated_at')
         .eq('business_date', date).maybeSingle(),
-      db.from('sales').select('total_centavos, payment_method')
+      db.from('sales').select('total_centavos, payment_method, void:sale_voids(voided_at)')
         .gte('created_at', dayStart(date)).lt('created_at', dayStart(addDays(date, 1))),
       db.from('credit_ledger').select('payment_method, amount_centavos')
         .eq('entry_type', 'payment')
         .gte('created_at', dayStart(date)).lt('created_at', dayStart(addDays(date, 1))),
       db.from('business_expenses').select('amount_centavos').eq('expense_date', date),
+      db.from('sale_voids').select('refund_method, refund_centavos')
+        .gte('voided_at', dayStart(date)).lt('voided_at', dayStart(addDays(date, 1))),
     ]);
     const record = unwrap(drawer);
     const saleRows = unwrap(sales);
     const paymentRows = unwrap(payments);
     const expenseRows = unwrap(expenses);
-    const totals = { cash_sales_centavos: 0, ewallet_sales_centavos: 0, utang_charged_centavos: 0, hulog_cash_centavos: 0, hulog_ewallet_centavos: 0 };
+    const totals = { cash_sales_centavos: 0, ewallet_sales_centavos: 0, utang_charged_centavos: 0, hulog_cash_centavos: 0, hulog_ewallet_centavos: 0, cash_refunds_centavos: 0 };
     for (const sale of saleRows) {
       const method = sale.payment_method ?? 'cash';
       if (method === 'cash') totals.cash_sales_centavos += Number(sale.total_centavos ?? 0);
       else if (method === 'ewallet') totals.ewallet_sales_centavos += Number(sale.total_centavos ?? 0);
-      else if (method === 'utang') totals.utang_charged_centavos += Number(sale.total_centavos ?? 0);
+      else if (!sale.void) totals.utang_charged_centavos += Number(sale.total_centavos ?? 0);
+    }
+    // A voided sale stays in the day its money came in; the refund leaves the drawer on the day it was given.
+    for (const refund of unwrap(voids)) {
+      if (refund.refund_method === 'cash') totals.cash_refunds_centavos += Number(refund.refund_centavos);
+      else totals.ewallet_sales_centavos -= Number(refund.refund_centavos);
     }
     for (const payment of paymentRows) {
       if (payment.payment_method === 'cash') totals.hulog_cash_centavos += Number(payment.amount_centavos ?? 0);
@@ -215,7 +235,7 @@ export function salesRoutes({ db, mw, config, logger }) {
       counted_cash_centavos: record?.counted_cash_centavos == null ? null : Number(record.counted_cash_centavos),
       ...totals,
       cash_expenses_centavos: expenseTotal,
-      expected_cash_centavos: openingCash + totals.cash_sales_centavos + totals.hulog_cash_centavos - expenseTotal,
+      expected_cash_centavos: openingCash + totals.cash_sales_centavos + totals.hulog_cash_centavos - totals.cash_refunds_centavos - expenseTotal,
     } });
   });
 
@@ -260,6 +280,27 @@ export function salesRoutes({ db, mw, config, logger }) {
     res.json({ data: withStore(row) });
   });
 
+  // The owner can void any sale. A cashier can void their own when an owner types in their PIN.
+  r.post('/sales/:id/void', requireAuth, mw.limiters.checkout, validate({ params: idParam, body: voidBody }), async (req, res) => {
+    const { id } = req.valid.params;
+    const b = req.valid.body;
+    let approvedBy = req.user.id;
+    if (req.user.role !== 'owner') {
+      const own = unwrap(await db.from('sales').select('id').eq('id', id).eq('cashier_id', req.user.id).maybeSingle());
+      if (!own) throw new AppError(404, 'NOT_FOUND', 'Sale not found.');
+      if (!b.owner_pin) throw new AppError(422, 'OWNER_PIN_REQUIRED', 'Ask the owner to enter their PIN.');
+      const owners = unwrap(await db.from('profiles').select('id, pin:staff_pins(profile_id)').eq('role', 'owner').eq('is_active', true))
+        .filter((owner) => owner.pin);
+      if (!owners.length) throw new AppError(422, 'OWNER_PIN_NOT_SET', 'The owner has not set a PIN yet. They can set one in My account.');
+      approvedBy = await checkPin(db, owners.map((owner) => owner.id), b.owner_pin);
+    }
+    const data = unwrap(await db.rpc('void_sale', {
+      p_actor: req.user.id, p_approved_by: approvedBy, p_sale_id: id,
+      p_reason: b.reason, p_refund_method: b.refund_method, p_restock: b.restock,
+    }));
+    res.json({ data });
+  });
+
   r.get('/reports/daily-sales', requireAuth, requireOwner, validate({ query: rangeQuery }), async (req, res) => {
     const { from, to } = req.valid.query;
     const rows = unwrap(await db.rpc('daily_sales_summary', { p_actor: req.user.id, p_from: from, p_to: to }));
@@ -276,7 +317,7 @@ export function salesRoutes({ db, mw, config, logger }) {
     const itemsPageSize = 1000;
 
     for (let salesOffset = 0; ; salesOffset += salesPageSize) {
-      const sales = unwrap(await db.from('sales').select('id')
+      const sales = unwrap(await db.from('sales').select('id, void:sale_voids(voided_at)').is('void', null)
         .gte('created_at', dayStart(from)).lt('created_at', dayStart(afterTo))
         .order('created_at').order('id')
         .range(salesOffset, salesOffset + salesPageSize - 1));
@@ -349,11 +390,19 @@ export function salesRoutes({ db, mw, config, logger }) {
     const productTotals = new Map();
     const pageSize = 100;
     for (let offset = 0; ; offset += pageSize) {
-      let query = db.from('sales').select('id, created_at, total_centavos, payment_method')
+      let query = db.from('sales').select('id, created_at, total_centavos, payment_method, void:sale_voids(voided_at)')
         .gte('created_at', dayStart(from)).lt('created_at', dayStart(addDays(to, 1)));
       if (req.user.role !== 'owner') query = query.eq('cashier_id', req.user.id);
-      const sales = unwrap(await query.order('created_at').order('id').range(offset, offset + pageSize - 1));
-      if (sales.length === 0) break;
+      const allSales = unwrap(await query.order('created_at').order('id').range(offset, offset + pageSize - 1));
+      if (allSales.length === 0) break;
+      for (const sale of allSales) {
+        // Money that came in; refunds are taken off below, on the day they were given. Voided Utang was never money.
+        const method = sale.payment_method ?? 'cash';
+        if (sale.void && method === 'utang') continue;
+        const field = method === 'cash' ? 'cash_sales_centavos' : method === 'ewallet' ? 'ewallet_sales_centavos' : 'utang_charged_centavos';
+        reconciliation[field] += Number(sale.total_centavos ?? 0);
+      }
+      const sales = allSales.filter((sale) => !sale.void);
 
       const saleIds = sales.map((sale) => sale.id);
       const saleItems = saleIds.length
@@ -380,10 +429,6 @@ export function salesRoutes({ db, mw, config, logger }) {
       for (const sale of sales) {
         const bucket = periodStart(manilaDate(sale.created_at), period);
         const qtySold = itemQtyBySale.get(sale.id) ?? 0;
-        const method = sale.payment_method ?? 'cash';
-        const reconciliationField = method === 'cash' ? 'cash_sales_centavos'
-          : method === 'ewallet' ? 'ewallet_sales_centavos' : 'utang_charged_centavos';
-        reconciliation[reconciliationField] += Number(sale.total_centavos ?? 0);
         const total = totals.get(bucket) ?? {
           txn_count: 0, total_centavos: 0, qty_sold: 0,
           estimated_gross_profit_centavos: 0, uncosted_sales_centavos: 0, profit_complete: true, has_profit: false,
@@ -416,7 +461,13 @@ export function salesRoutes({ db, mw, config, logger }) {
         product.total_centavos += Number(item.line_total_centavos ?? 0);
         productTotals.set(key, product);
       }
-      if (sales.length < pageSize) break;
+      if (allSales.length < pageSize) break;
+    }
+    let refundsQuery = db.from('sale_voids').select('refund_method, refund_centavos, sale:sales!inner(cashier_id)')
+      .gte('voided_at', dayStart(from)).lt('voided_at', dayStart(addDays(to, 1)));
+    if (!owner) refundsQuery = refundsQuery.eq('sale.cashier_id', req.user.id);
+    for (const refund of unwrap(await refundsQuery)) {
+      reconciliation[refund.refund_method === 'cash' ? 'cash_sales_centavos' : 'ewallet_sales_centavos'] -= Number(refund.refund_centavos);
     }
 
     let paymentsQuery = db.from('credit_ledger').select('payment_method, amount_centavos')

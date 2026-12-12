@@ -34,6 +34,7 @@ const validSaleMode = ({ sale_mode, price_centavos, pack_size, pack_price_centav
   }
   return pack_size == null && pack_price_centavos == null;
 };
+const pin = z.string().regex(/^\d{4,6}$/, 'Use 4 to 6 digits');
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((s) => {
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s);
@@ -75,6 +76,7 @@ export const productCreate = z.strictObject({
   cost_centavos: int(0, 100_000_000),
   initial_stock: int(0, 1_000_000).default(0),
   low_stock_threshold: int(0, 1_000_000).default(5),
+  expiry_date: ymd.nullable().optional(),
 }).refine(validSaleMode, {
   path: ['sale_mode'],
   message: 'Bundle products need a pack size and a pack price equal to the sale price; individual products cannot have pack fields.',
@@ -91,6 +93,7 @@ export const productUpdate = z.strictObject({
   pack_price_centavos: packPrice,
   cost_centavos: int(0, 100_000_000).optional(),
   low_stock_threshold: int(0, 1_000_000),
+  expiry_date: ymd.nullable().optional(),
 }).refine((value) => {
   if (value.sale_mode === undefined && value.pack_size === undefined && value.pack_price_centavos === undefined) return true;
   return validSaleMode(value);
@@ -102,6 +105,7 @@ export const stockAdjustment = z.strictObject({
   delta: int(-1_000_000, 1_000_000).refine((n) => n !== 0, 'Cannot be zero'),
   reason: z.enum(['new_delivery', 'damaged', 'expired', 'stock_count_correction', 'other']),
   note: z.string().trim().max(500).optional(),
+  expiry_date: ymd.nullable().optional(),   // earliest expiry on the shelf after this change; null clears it
 });
 
 export const categoryCreate = z.strictObject({
@@ -128,6 +132,23 @@ export const checkoutBody = z.strictObject({
   path: ['customer_id'],
   message: 'Choose a customer for an Utang sale.',
 });
+// A sale that already happened without internet. Unlike checkout it carries the prices the customer was charged.
+export const offlineSaleBody = z.strictObject({
+  idempotency_key: id,
+  sold_at: z.iso.datetime(),
+  items: z.array(z.strictObject({
+    product_id: id.nullable(), name, unit_price_centavos: centavos, qty: int(1, 9999), units_per_sale: int(1, 9999),
+  })).min(1).max(100),
+  cash_received_centavos: int(1, 100_000_000_000),
+  payment_method: z.enum(['cash', 'ewallet', 'utang']),
+  customer_id: id.nullable(),
+});
+export const voidBody = z.strictObject({
+  reason: z.string().trim().min(1, 'Required').max(200),
+  refund_method: z.enum(['cash', 'ewallet']),
+  restock: z.boolean(),
+  owner_pin: pin.optional(),
+});
 export const customerCreate = z.strictObject({
   name,
   nickname_address: z.string().trim().max(160).default(''),
@@ -153,4 +174,7 @@ export const userCreate = z.strictObject({
 export const userUpdate = z.strictObject({
   full_name: z.string().trim().min(1).max(100).optional(),
   is_active: z.boolean().optional(),
-}).refine((v) => v.full_name !== undefined || v.is_active !== undefined, 'Nothing to update');
+  password: z.string().min(10, 'At least 10 characters').max(72).optional(),
+}).refine((v) => Object.keys(v).length > 0, 'Nothing to update');
+export const pinBody = z.strictObject({ pin });
+export const pinSwitchBody = z.strictObject({ profile_id: id, pin });
