@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { AppError, unwrap } from '../errors.js';
+import { SALE_COST } from '../saleCost.js';
 import { validate, idParam, userCreate, userUpdate } from '../validation.js';
 
 const manilaToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
@@ -39,26 +40,20 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
     const todayRows = todaySales.data ?? [];
     const saleIds = todayRows.map((sale) => sale.id);
     const saleItems = saleIds.length
-      ? unwrap(await db.from('sale_items').select('sale_id, product_id, qty, units_per_sale, line_total_centavos').in('sale_id', saleIds))
+      ? unwrap(await db.from('sale_items').select(`sale_id, qty, units_per_sale, line_total_centavos, ${SALE_COST}`).in('sale_id', saleIds))
       : [];
-    const productIds = [...new Set(saleItems.map((item) => item.product_id).filter(Boolean))];
-    const costs = productIds.length
-      ? unwrap(await db.from('product_costs').select('product_id, cost_centavos').in('product_id', productIds))
-      : [];
-    const costByProduct = new Map(costs.map((row) => [row.product_id, Number(row.cost_centavos)]));
-    const completeBySale = new Map(todayRows.map((sale) => [sale.id, true]));
-    let profit = 0;
+    let profit = 0;         // items whose cost is known
+    let costedSales = 0;    // the sales amount that profit covers
     for (const item of saleItems) {
-      const cost = costByProduct.get(item.product_id);
-      if (cost == null || cost <= 0) completeBySale.set(item.sale_id, false);
-      else if (completeBySale.get(item.sale_id)) {
-        profit += Number(item.line_total_centavos) - cost * Number(item.qty) * Number(item.units_per_sale ?? 1);
+      const cost = item.cost?.unit_cost_centavos;
+      if (cost != null) {
+        costedSales += Number(item.line_total_centavos);
+        profit += Number(item.line_total_centavos) - Number(cost) * Number(item.qty) * Number(item.units_per_sale ?? 1);
       }
     }
-    if (saleItems.length === 0 && todayRows.length > 0) {
-      for (const sale of todayRows) completeBySale.set(sale.id, false);
-    }
-    const profitComplete = [...completeBySale.values()].every(Boolean);
+    const todaySalesTotal = todayRows.reduce((sum, sale) => sum + Number(sale.total_centavos), 0);
+    const uncostedSales = todaySalesTotal - costedSales;
+    const profitComplete = uncostedSales === 0;
     const paymentTotals = { cash: 0, ewallet: 0, utang: 0 };
     for (const sale of todayRows) {
       const method = sale.payment_method ?? 'cash';
@@ -73,7 +68,8 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
     res.json({ data: {
       date: today,
       today_total_centavos: Number(todayRow?.total_centavos ?? 0),
-      today_estimated_gross_profit_centavos: profitComplete ? profit : null,
+      today_estimated_gross_profit_centavos: profitComplete || costedSales > 0 ? profit : null,
+      today_uncosted_sales_centavos: uncostedSales,
       today_profit_complete: profitComplete,
       today_payment_totals: paymentTotals,
       today_transactions: Number(todayRow?.txn_count ?? 0),

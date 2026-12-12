@@ -127,7 +127,7 @@ describe('integrity triggers (apply to every role, including the database owner)
       'update public.sales set total_centavos = 1', 'delete from public.sales',
       'update public.sale_items set qty = 99', 'delete from public.sale_items',
       'update public.inventory_movements set delta = 99', 'delete from public.inventory_movements',
-      'truncate public.sales cascade', 'truncate public.sale_items', 'truncate public.inventory_movements',
+      'truncate public.sales cascade', 'truncate public.sale_items cascade', 'truncate public.inventory_movements',
       'delete from public.checkout_requests', 'update public.checkout_requests set request_hash = \'x\'',
     ]) {
       await expectCode(sup.query(sql), 'IMMUTABLE_RECORD');

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { AppError, fromDbError, unwrap } from '../errors.js';
 import { paged } from '../paging.js';
+import { SALE_COST } from '../saleCost.js';
 import {
   validate, idParam, keyParam, checkoutBody, salesQuery, rangeQuery, periodSalesQuery, expenseCreate,
   customerCreate, customerUpdate, creditPayment, cashDrawerQuery, cashDrawerUpdate,
@@ -356,27 +357,23 @@ export function salesRoutes({ db, mw, config, logger }) {
 
       const saleIds = sales.map((sale) => sale.id);
       const saleItems = saleIds.length
-        ? unwrap(await db.from('sale_items').select('sale_id, product_id, product_name, qty, units_per_sale, line_total_centavos').in('sale_id', saleIds))
+        // Cost data is private to owners. Cashiers may see their own sales summary,
+        // but their response must never include cost-derived margin information.
+        ? unwrap(await db.from('sale_items')
+          .select(`sale_id, product_id, product_name, qty, units_per_sale, line_total_centavos${owner ? `, ${SALE_COST}` : ''}`)
+          .in('sale_id', saleIds))
         : [];
-      const trackedProductIds = [...new Set(saleItems.map((item) => item.product_id).filter(Boolean))];
-      // Cost data is private to owners. Cashiers may see their own sales summary,
-      // but their response must never include cost-derived margin information.
-      const productCosts = owner && trackedProductIds.length
-        ? unwrap(await db.from('product_costs').select('product_id, cost_centavos')
-          .in('product_id', trackedProductIds))
-        : [];
-      const productCostMap = new Map(productCosts.map((row) => [row.product_id, Number(row.cost_centavos || 0)]));
       const itemQtyBySale = new Map();
-      const saleCostBySale = new Map();
-      const saleCostCompleteBySale = new Map(sales.map((sale) => [sale.id, true]));
+      const profitBySale = new Map();     // owner only: profit of the items whose cost is known
+      const uncostedBySale = new Map();   // owner only: sales amount of the items whose cost is not known
       for (const item of saleItems) {
         const qty = Number(item.qty || 0) * Number(item.units_per_sale ?? 1);
         itemQtyBySale.set(item.sale_id, (itemQtyBySale.get(item.sale_id) ?? 0) + qty);
         if (owner) {
-          const cost = productCostMap.get(item.product_id);
-          // A zero cost is how the product form records an unknown cost.
-          if (cost == null || cost <= 0) saleCostCompleteBySale.set(item.sale_id, false);
-          else saleCostBySale.set(item.sale_id, (saleCostBySale.get(item.sale_id) ?? 0) + qty * cost);
+          const cost = item.cost?.unit_cost_centavos;   // missing for custom items and when the cost was never known
+          const amount = Number(item.line_total_centavos ?? 0);
+          if (cost == null) uncostedBySale.set(item.sale_id, (uncostedBySale.get(item.sale_id) ?? 0) + amount);
+          else profitBySale.set(item.sale_id, (profitBySale.get(item.sale_id) ?? 0) + amount - qty * Number(cost));
         }
       }
 
@@ -387,24 +384,22 @@ export function salesRoutes({ db, mw, config, logger }) {
         const reconciliationField = method === 'cash' ? 'cash_sales_centavos'
           : method === 'ewallet' ? 'ewallet_sales_centavos' : 'utang_charged_centavos';
         reconciliation[reconciliationField] += Number(sale.total_centavos ?? 0);
-        const costComplete = owner && saleCostCompleteBySale.get(sale.id) === true && qtySold > 0;
-        const estimatedGrossProfit = costComplete
-          ? Number(sale.total_centavos) - (saleCostBySale.get(sale.id) ?? 0)
-          : null;
         const total = totals.get(bucket) ?? {
           txn_count: 0, total_centavos: 0, qty_sold: 0,
-          estimated_gross_profit_centavos: 0, profit_complete: true,
+          estimated_gross_profit_centavos: 0, uncosted_sales_centavos: 0, profit_complete: true, has_profit: false,
           expense_total_centavos: 0,
         };
         total.txn_count += 1;
         total.total_centavos += Number(sale.total_centavos);
         total.qty_sold += qtySold;
         if (owner) {
-          if (!costComplete) {
-            total.profit_complete = false;
-            total.estimated_gross_profit_centavos = null;
-          } else if (total.profit_complete) {
-            total.estimated_gross_profit_centavos += estimatedGrossProfit;
+          // A sale with no readable items has an unknown cost too.
+          const uncosted = qtySold > 0 ? (uncostedBySale.get(sale.id) ?? 0) : Number(sale.total_centavos);
+          total.uncosted_sales_centavos += uncosted;
+          if (uncosted > 0) total.profit_complete = false;
+          if (profitBySale.has(sale.id)) {
+            total.has_profit = true;
+            total.estimated_gross_profit_centavos += profitBySale.get(sale.id);
           }
         }
         totals.set(bucket, total);
@@ -443,7 +438,7 @@ export function salesRoutes({ db, mw, config, logger }) {
         const bucket = periodStart(expense.expense_date, period);
         const total = totals.get(bucket) ?? {
           txn_count: 0, total_centavos: 0, qty_sold: 0,
-          estimated_gross_profit_centavos: 0, profit_complete: true,
+          estimated_gross_profit_centavos: 0, uncosted_sales_centavos: 0, profit_complete: true, has_profit: false,
           expense_total_centavos: 0,
         };
         total.expense_total_centavos += Number(expense.amount_centavos);
@@ -463,12 +458,13 @@ export function salesRoutes({ db, mw, config, logger }) {
           qty_sold: total.qty_sold,
         };
         if (owner) {
-          row.estimated_gross_profit_centavos = total.estimated_gross_profit_centavos;
+          // Profit covers items with a known cost; it is null only when none of the sales has one.
+          const gross = total.has_profit || total.profit_complete ? total.estimated_gross_profit_centavos : null;
+          row.estimated_gross_profit_centavos = gross;
           row.profit_complete = total.profit_complete;
+          row.uncosted_sales_centavos = total.uncosted_sales_centavos;
           row.expense_total_centavos = total.expense_total_centavos;
-          row.net_profit_centavos = total.profit_complete
-            ? total.estimated_gross_profit_centavos - total.expense_total_centavos
-            : null;
+          row.net_profit_centavos = gross == null ? null : gross - total.expense_total_centavos;
         }
         return row;
       });
