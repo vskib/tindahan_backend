@@ -48,6 +48,17 @@ export function createSupabaseDeps(config) {
       if (error?.code === 'weak_password') throw new AppError(400, 'WEAK_PASSWORD', 'That password is too weak. Use a longer, less common password.');
       if (error) throw error;
     },
+    /** The new address works at once; the old one can no longer sign in or receive reset links. */
+    async setEmail(id, email) {
+      const { error } = await admin.auth.admin.updateUserById(id, { email, email_confirm: true });
+      if (!error) return;
+      // Supabase reports an address that is already used only as a general failure here, so look for it.
+      const { data } = await admin.auth.admin.listUsers({ perPage: 1000 });
+      if (data?.users?.some((user) => user.id !== id && user.email?.toLowerCase() === email.toLowerCase())) {
+        throw new AppError(409, 'EMAIL_TAKEN', 'This email already has an account. Use a different email.');
+      }
+      throw error;
+    },
     /** A single-use token the browser exchanges for a normal session of this user. No email is sent. */
     async createLoginToken(email) {
       const { data, error } = await admin.auth.admin.generateLink({ type: 'magiclink', email });

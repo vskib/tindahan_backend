@@ -147,14 +147,15 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
   r.patch('/users/:id', requireAuth, requireOwner, mw.limiters.admin,
     validate({ params: idParam, body: userUpdate }), async (req, res) => {
       const { id } = req.valid.params;
-      const { full_name, is_active, password } = req.valid.body;
+      const { full_name, is_active, email, password } = req.valid.body;
       if (id === req.user.id && is_active === false) {
         throw new AppError(400, 'CANNOT_DISABLE_SELF', 'You cannot turn off your own account.');
       }
-      if (password !== undefined) {
+      if (password !== undefined || email !== undefined) {
         const target = unwrap(await db.from('profiles').select('role').eq('id', id).maybeSingle());
-        if (target?.role !== 'cashier') throw new AppError(400, 'NOT_A_CASHIER', 'Only a cashier’s password can be changed here.');
-        await auth.setPassword(id, password);
+        if (target?.role !== 'cashier') throw new AppError(400, 'NOT_A_CASHIER', 'Only a cashier’s email and password can be changed here.');
+        if (email !== undefined) await auth.setEmail(id, email);
+        if (password !== undefined) await auth.setPassword(id, password);
         if (full_name === undefined && is_active === undefined) return res.status(204).send();
       }
       const patch = {};

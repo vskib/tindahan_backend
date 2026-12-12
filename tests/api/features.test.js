@@ -246,6 +246,22 @@ describe('staff PINs', () => {
   });
 });
 
+describe('owner changes a cashier’s email', () => {
+  it('works for cashiers only, and refuses an address that is not an email', async () => {
+    const set = [];
+    a = makeApp(infra, { authOverrides: { setEmail: async (id, email) => { set.push([id, email]); } } });
+    const send = (id, email, user = owner) => a.as(user).patch(`/api/users/${id}`).send({ email });
+    ok(await send(cashier, 'store+ana@gmail.com'), 204);
+    fails(await send(owner, 'x@gmail.com'), 400, 'NOT_A_CASHIER');
+    const bad = await send(cashier, 'ana');
+    assert.deepEqual([bad.status, bad.body.error.fields[0].message], [400, 'Enter an email address, such as name@gmail.com.']);
+    assert.equal((await send(cashier, 'x@gmail.com', cashier)).status, 403);
+    const both = ok(await a.as(owner).patch(`/api/users/${cashier}`).send({ full_name: 'Ana Reyes', email: 'b@gmail.com' }));
+    assert.equal(both.full_name, 'Ana Reyes');
+    assert.deepEqual(set, [[cashier, 'store+ana@gmail.com'], [cashier, 'b@gmail.com']]);
+  });
+});
+
 describe('owner sets a new cashier password', () => {
   it('works for cashiers only', async () => {
     const set = [];

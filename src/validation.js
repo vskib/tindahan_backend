@@ -182,6 +182,7 @@ export const userCreate = z.strictObject({
 export const userUpdate = z.strictObject({
   full_name: z.string().trim().min(1).max(100).optional(),
   is_active: z.boolean().optional(),
+  email: z.email().max(254).optional(),
   password: z.string().min(10, 'At least 10 characters').max(72).optional(),
 }).refine((v) => Object.keys(v).length > 0, 'Nothing to update');
 export const pinBody = z.strictObject({ pin });
