@@ -41,11 +41,11 @@ export function salesRoutes({ db, mw, config, logger }) {
       logger.error('[checkout] failed', error.code || '(no code)', error.message);
       if (/^[0-9A-Z]{5}$/.test(error.code ?? '')) {
         // The database raised an error, so the transaction rolled back: no sale was recorded.
-        throw new AppError(500, 'CHECKOUT_FAILED', 'The sale could not be completed and nothing was saved. Please try again.');
+        throw new AppError(500, 'CHECKOUT_FAILED', 'The sale was not saved. Please try again.');
       }
       // Network/gateway failure: the sale may or may not have committed. Never guess; never auto-retry.
       throw new AppError(503, 'CHECKOUT_OUTCOME_UNKNOWN',
-        'We could not confirm whether this sale was saved. Do not start it again yet: check the sale status first.',
+        'We are not sure if this sale was saved. Check it first before you start a new sale.',
         { idempotency_key: b.idempotency_key });
     }
     res.status(data.replayed ? 200 : 201).json({ data: withStore(data) });
@@ -189,7 +189,7 @@ export function salesRoutes({ db, mw, config, logger }) {
       .delete({ count: 'exact' })
       .eq('id', req.valid.params.id)
       .eq('owner_id', req.user.id);
-    if (result.error) throw fromDbError(result.error) ?? new AppError(500, 'EXPENSE_DELETE_FAILED', 'The expense could not be deleted.');
+    if (result.error) throw fromDbError(result.error) ?? new AppError(500, 'EXPENSE_DELETE_FAILED', 'The expense was not deleted. Please try again.');
     res.status(204).send();
   });
 

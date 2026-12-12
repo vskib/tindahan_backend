@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { AppError } from './errors.js';
 
+// Plain words for mistakes that have no message of their own; the built-in ones are written for programmers.
+z.config({ customError: (issue) => {
+  if (issue.code === 'too_small') return issue.origin === 'string' ? `Enter at least ${issue.minimum} characters.` : `Enter ${issue.minimum} or more.`;
+  if (issue.code === 'too_big') return issue.origin === 'string' ? `Too long. Use ${issue.maximum} characters or fewer.` : 'That number is too big.';
+  if (issue.code === 'invalid_format' && issue.format === 'email') return 'Enter an email address, such as name@gmail.com.';
+  return 'Check this and enter it again.';
+} });
+
 export const validate = (schemas) => (req, res, next) => {
   req.valid = {};
   for (const part of ['params', 'query', 'body']) {
@@ -8,7 +16,7 @@ export const validate = (schemas) => (req, res, next) => {
     const input = part === 'body' ? (req.body ?? {}) : req[part];
     const r = schemas[part].safeParse(input);
     if (!r.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Please check the form and try again.', {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Some details are missing or wrong. Check them, then try again.', {
         fields: r.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
       });
     }
@@ -34,11 +42,11 @@ const validSaleMode = ({ sale_mode, price_centavos, pack_size, pack_price_centav
   }
   return pack_size == null && pack_price_centavos == null;
 };
-const pin = z.string().regex(/^\d{4,6}$/, 'Use 4 to 6 digits');
-const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((s) => {
+const pin = z.string().regex(/^\d{4,6}$/, 'Use 4 to 6 numbers.');
+const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Choose a date.').refine((s) => {
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s);
-}, 'Not a real date');
+}, 'That date does not exist. Choose another date.');
 
 export const idParam = z.object({ id });
 export const keyParam = z.object({ key: id });

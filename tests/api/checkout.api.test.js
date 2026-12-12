@@ -102,7 +102,7 @@ describe('POST /api/checkout', () => {
     const r = await sell(c1, [line(p, 3)], 99999);
     assert.equal(r.status, 409);
     assert.equal(r.body.error.code, 'INSUFFICIENT_STOCK');
-    assert.match(r.body.error.message, /Last Biscuit.*2 available, 3 requested/);
+    assert.match(r.body.error.message, /Not enough Last Biscuit.*have 2.*needs 3/);
     assert.equal((await sell(c1, [line(uuid())], 99999)).status, 404);
     assert.equal(await stockOf(infra.sup, p), 2);
   });

@@ -13,7 +13,7 @@ export function createSupabaseDeps(config) {
       const { data, error } = await admin.auth.getUser(token);
       // Supabase being unreachable or busy says nothing about the session, so it must not sign the user out.
       if (error && (!error.status || error.status === 429 || error.status >= 500) && error.name !== 'AuthSessionMissingError') {
-        throw new AppError(503, 'AUTH_UNAVAILABLE', 'Unable to check your sign-in right now. Please try again.');
+        throw new AppError(503, 'AUTH_UNAVAILABLE', 'We cannot check your sign-in right now. Wait a minute, then try again.');
       }
       if (error || !data?.user) return null;
       return { id: data.user.id };
@@ -24,12 +24,12 @@ export function createSupabaseDeps(config) {
       });
       if (error) {
         if (error.code === 'email_exists' || error.code === 'user_already_exists') {
-          throw new AppError(409, 'EMAIL_TAKEN', 'An account with this email already exists.');
+          throw new AppError(409, 'EMAIL_TAKEN', 'This email already has an account. Use a different email.');
         }
         if (error.code === 'weak_password') {
           throw new AppError(400, 'WEAK_PASSWORD', 'That password is too weak. Use a longer, less common password.');
         }
-        const e = new AppError(500, 'INTERNAL_ERROR', 'Something went wrong. Please try again.');
+        const e = new AppError(500, 'INTERNAL_ERROR', 'Something went wrong on our side. Wait a minute, then try again.');
         e.cause = error;
         throw e;
       }

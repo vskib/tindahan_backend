@@ -1,7 +1,7 @@
 import { rateLimit } from 'express-rate-limit';
 import { AppError, unwrap } from './errors.js';
 
-const limited = { error: { code: 'RATE_LIMITED', message: 'Too many requests. Please wait a moment and try again.' } };
+const limited = { error: { code: 'RATE_LIMITED', message: 'Too many tries in a short time. Wait a minute, then try again.' } };
 
 export function makeLimiters(cfg) {
   const base = { standardHeaders: 'draft-7', legacyHeaders: false, message: limited };
@@ -21,20 +21,20 @@ export function makeAuth({ auth, db }) {
   const requireAuth = async (req, res, next) => {
     const m = /^Bearer ([A-Za-z0-9._-]+)$/.exec(
   req.get('authorization') ?? '');
-    if (!m || m[1].length > 4096) throw new AppError(401, 'UNAUTHENTICATED', 'Please log in.');
+    if (!m || m[1].length > 4096) throw new AppError(401, 'UNAUTHENTICATED', 'Please sign in.');
     let identity;
     try {
       identity = await auth.verifyToken(m[1]);
     } catch {
-      throw new AppError(503, 'AUTH_UNAVAILABLE', 'Login service is temporarily unavailable. Please try again.');
+      throw new AppError(503, 'AUTH_UNAVAILABLE', 'We cannot check your sign-in right now. Wait a minute, then try again.');
     }
-    if (!identity) throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
+    if (!identity) throw new AppError(401, 'SESSION_EXPIRED', 'You were signed out. Please sign in again.');
 
     // Role and active flag come from our own database on EVERY request, never from the token.
     const profile = unwrap(await db.from('profiles').select('id, full_name, role, is_active')
       .eq('id', identity.id).maybeSingle());
-    if (!profile) throw new AppError(403, 'NO_PROFILE', 'This account is not set up for the store system.');
-    if (!profile.is_active) throw new AppError(403, 'ACCOUNT_DISABLED', 'This account has been disabled.');
+    if (!profile) throw new AppError(403, 'NO_PROFILE', 'This account does not belong to this store. Ask the store owner to add you.');
+    if (!profile.is_active) throw new AppError(403, 'ACCOUNT_DISABLED', 'Your account is turned off. Ask the store owner to turn it on.');
     req.user = profile;
     next();
   };

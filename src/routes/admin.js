@@ -139,7 +139,7 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
     if (error) {
       await Promise.resolve(auth.deleteUser(id)).catch((e) => logger.error('[users] cleanup failed', e?.message));
       logger.error('[users] profile insert failed', error.code, error.message);
-      throw new AppError(500, 'INTERNAL_ERROR', 'The account could not be created. Please try again.');
+      throw new AppError(500, 'INTERNAL_ERROR', 'The account was not created. Please try again.');
     }
     res.status(201).json({ data: { id, email, full_name, role: 'cashier', is_active: true } });
   });
@@ -149,7 +149,7 @@ export function adminRoutes({ db, auth, mw, config, logger }) {
       const { id } = req.valid.params;
       const { full_name, is_active, password } = req.valid.body;
       if (id === req.user.id && is_active === false) {
-        throw new AppError(400, 'CANNOT_DISABLE_SELF', 'You cannot disable your own account.');
+        throw new AppError(400, 'CANNOT_DISABLE_SELF', 'You cannot turn off your own account.');
       }
       if (password !== undefined) {
         const target = unwrap(await db.from('profiles').select('role').eq('id', id).maybeSingle());
